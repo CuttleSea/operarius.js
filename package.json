@@ -1,0 +1,13 @@
+{
+  "name": "operarius.js",
+  "version": "0.0.0",
+  "description": "Pure JavaScript Opus codec for the browser (work in progress)",
+  "type": "module",
+  "license": "LGPL-3.0-or-later",
+  "scripts": {
+    "test": "node --test",
+    "reference": "tools/fetch-reference.sh",
+    "reference:vectors": "tools/check-vectors.sh",
+    "reference:streams": "node tools/gen-streams.mjs"
+  }
+}

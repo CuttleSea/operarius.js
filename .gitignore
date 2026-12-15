@@ -1,0 +1,7 @@
+# Reference material built by tools/fetch-reference.sh and tools/gen-streams.mjs:
+# libopus sources and binaries, the official test vectors, generated streams
+# and reference decodes. Never committed (size and licence).
+/reference/
+node_modules/
+*.pcm
+*.bit
