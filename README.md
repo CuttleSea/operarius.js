@@ -19,7 +19,30 @@ target runtime.
 
 ## Status
 
-**Stage 0 of 7** — reference and test harness. There is no codec code yet.
+**Stage 1 of 7** — range coder and packet layer.
+
+- `core/entenc.js`, `core/entdec.js`, `core/entcode.js`: the range encoder
+  and decoder (RFC 6716 §4.1, §5.1): `encode`/`decode`/`update`, binary
+  symbols, `bitLogp`, `icdf`, `icdf16`, `uint`, raw `bits` from the end of
+  the buffer, `tell`/`tellFrac`, `done`, the final range (`rng`).
+- `core/laplace.js`: Laplace coding of CELT energy deltas.
+- `packet.js`: the TOC (mode, bandwidth, frame size, stereo, configuration),
+  framing codes 0–3 with CBR/VBR and padding, parsing with libopus's exact
+  errors (`parse`, `parseImpl`, also self-delimited), frame-count and
+  duration helpers, and the repacketizer (`Repacketizer`, `split`, `join`),
+  which carries packet extensions in the padding through as libopus 1.6.1
+  does.
+
+Checked against libopus symbol by symbol: `tools/ec-reference.mjs` runs
+seeded random symbol scripts through both and compares the coder state after
+every symbol and the final bytes, encoding and decoding in both directions;
+`tools/packet-reference.mjs` compares parsing, the helpers and the
+repacketizer packet by packet on every reference stream and test vector and
+on random packets. Both need two small libopus drivers in
+`$OPERARIUS_REF/drivers/` (`ecdrv`, `pktdrv`); without them those tests skip
+and the tests on the committed fixtures in `test/fixtures/` (libopus output
+for short scripts and synthetic packets, no audio; written by
+`tools/gen-fixtures.mjs`) still run.
 
 ### Reference and test harness
 
