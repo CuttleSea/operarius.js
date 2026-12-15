@@ -182,6 +182,17 @@ export function toS16(calls) {
   return out;
 }
 
+/**
+ * 16-bit samples as little-endian bytes (opus_compare's PCM format), on any host.
+ * @param {Int16Array} s
+ * @returns {Buffer}
+ */
+export function s16le(s) {
+  const b = Buffer.alloc(s.length * 2);
+  for (let k = 0; k < s.length; k++) b.writeInt16LE(s[k], 2 * k);
+  return b;
+}
+
 /** @param {Buffer} w @param {number} p @param {number} v */
 const put = (w, p, v) => w.writeUInt32LE(v >>> 0, p);
 
@@ -300,7 +311,7 @@ export function opusCompare(ref48, out, ch, rate) {
  * Widen 16-bit mono to stereo (opus_compare's reference format).
  * @param {Buffer} mono
  */
-function widen(mono) {
+export function widen(mono) {
   const out = Buffer.alloc(mono.length * 2);
   for (let k = 0; k < mono.length / 2; k++) {
     const s = mono.readInt16LE(2 * k);
@@ -343,7 +354,7 @@ export function checkStream(s, tmp) {
   const js = jsOpus(recs, s.rate, s.ch);
   const lib = libOpus(s.bit, s.rate, s.ch);
   const cmp = compareCalls(js, lib);
-  const pcm16 = Buffer.from(toS16(js).buffer);
+  const pcm16 = s16le(toS16(js));
   const out = join(tmp, 'out.pcm');
   writeFileSync(out, pcm16);
   const res = { ...cmp, compare: /** @type {{ pass: boolean, quality: string }[]} */ ([]), pcmExact: -1, pcmTotal: 0, celt: compareCelt(jsCelt(recs, s.ch), libCelt(s.bit, s.ch)) };
@@ -366,7 +377,7 @@ export function checkStream(s, tmp) {
     // No stored reference decode (scripted loss, malformed packets): libopus's
     // own 48 kHz decode of the same records, same channel count, as stereo.
     const r48 = join(tmp, 'lib48.pcm');
-    const pcm = Buffer.from(toS16(s.rate === 48000 ? lib : libOpus(s.bit, 48000, s.ch)).buffer);
+    const pcm = s16le(toS16(s.rate === 48000 ? lib : libOpus(s.bit, 48000, s.ch)));
     writeFileSync(r48, s.ch === 1 ? widen(pcm) : pcm);
     refs.push(r48);
   }
@@ -478,7 +489,8 @@ export function syntheticCelt(seed, count) {
 }
 
 /**
- * FNV-1a of each call's float samples (as bits): [packet, call, ret, final range, hash].
+ * FNV-1a of each call's float samples (their bits as little-endian bytes, on
+ * any host): [packet, call, ret, final range, hash].
  * @param {Call[]} calls
  * @returns {number[][]}
  */
@@ -486,8 +498,12 @@ export function hashCalls(calls) {
   return calls.map((c) => {
     let h = 0x811c9dc5;
     if (c.pcm) {
-      const b = new Uint8Array(c.pcm.buffer, c.pcm.byteOffset, c.pcm.byteLength);
-      for (let k = 0; k < b.length; k++) h = Math.imul(h ^ b[k], 0x01000193) >>> 0;
+      // Same-size views: element k of bits is the bit pattern of sample k.
+      const bits = new Uint32Array(Float32Array.from(c.pcm).buffer);
+      for (let k = 0; k < bits.length; k++) {
+        const v = bits[k];
+        for (let j = 0; j < 32; j += 8) h = Math.imul(h ^ ((v >>> j) & 0xff), 0x01000193) >>> 0;
+      }
     }
     return [c.i, c.fr, c.ret, c.rng >>> 0, h >>> 0];
   });

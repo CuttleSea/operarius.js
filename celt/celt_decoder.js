@@ -206,19 +206,21 @@ export class CeltDecoder {
   }
 
   /**
-   * deemphasis (accum = 0): de-emphasis, scaling and decimation into pcm.
+   * deemphasis: de-emphasis, scaling and decimation into pcm, or added to
+   * what pcm holds when accum is set (the SILK output in hybrid mode).
    * @param {Float32Array} pcm interleaved, `channels` channels
    * @param {number} po
    * @param {number} N
+   * @param {number} accum
    */
-  deemphasis(pcm, po, N) {
+  deemphasis(pcm, po, N, accum) {
     const C = this.channels;
     const mem = this.decodeMem;
     const ds = this.downsample;
     const coef0 = PREEMPH0;
     const memD = this.preemphMemD;
     const outSyn = DBS - N;
-    if (ds === 1 && C === 2) {
+    if (ds === 1 && C === 2 && !accum) {
       // Special case for stereo with no downsampling and no accumulation.
       let m0 = memD[0];
       let m1 = memD[1];
@@ -249,6 +251,12 @@ export class CeltDecoder {
           m = f(coef0 * tmp);
           scratch[j] = tmp;
         }
+      } else if (accum) {
+        for (let j = 0; j < N; j++) {
+          const tmp = f(f(mem[x + j] + m) + VERY_SMALL);
+          m = f(coef0 * tmp);
+          pcm[y + j * C] = f(pcm[y + j * C] + f(SIG2RES * tmp));
+        }
       } else {
         for (let j = 0; j < N; j++) {
           const tmp = f(f(mem[x + j] + VERY_SMALL) + m);
@@ -258,7 +266,11 @@ export class CeltDecoder {
       }
       memD[c] = m;
       if (ds > 1) {
-        for (let j = 0; j < Nd; j++) pcm[y + j * C] = f(SIG2RES * scratch[j * ds]);
+        if (accum) {
+          for (let j = 0; j < Nd; j++) pcm[y + j * C] = f(pcm[y + j * C] + f(SIG2RES * scratch[j * ds]));
+        } else {
+          for (let j = 0; j < Nd; j++) pcm[y + j * C] = f(SIG2RES * scratch[j * ds]);
+        }
       }
     } while (++c < C);
   }
@@ -569,8 +581,9 @@ export class CeltDecoder {
    * @param {number} po
    * @param {number} frameSize
    * @param {EcDec | null} [dec] a decoder already reading data (the Opus layer's), else this frame's own
+   * @param {number} [accum] add the output to what pcm holds (hybrid and SILK-only modes)
    */
-  decode(data, len, pcm, po, frameSize, dec = null) {
+  decode(data, len, pcm, po, frameSize, dec = null, accum = 0) {
     const CC = this.channels;
     const C = this.streamChannels;
     const mem = this.decodeMem;
@@ -593,7 +606,7 @@ export class CeltDecoder {
     if (effEnd > MODE.effEBands) effEnd = MODE.effEBands;
     if (data === null || len <= 1) {
       this.decodeLost(N, LM);
-      this.deemphasis(pcm, po, N);
+      this.deemphasis(pcm, po, N, accum);
       return (frameSize / this.downsample) | 0;
     }
     // Check if there are at least two packets received consecutively before
@@ -777,7 +790,7 @@ export class CeltDecoder {
       }
     } while (++c < 2);
     this.rng = dec.rng;
-    this.deemphasis(pcm, po, N);
+    this.deemphasis(pcm, po, N, accum);
     this.lossDuration = 0;
     this.plcDuration = 0;
     this.lastFrameType = FRAME_NORMAL;

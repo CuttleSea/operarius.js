@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { OPUS_UNIMPLEMENTED, OpusDecoder } from '../decoder.js';
+import { OpusDecoder } from '../decoder.js';
 import { CeltDecoder } from '../celt/celt_decoder.js';
 import { OPUS_BAD_ARG, OPUS_BUFFER_TOO_SMALL, OPUS_INVALID_PACKET } from '../packet.js';
 import {
@@ -55,14 +55,6 @@ test('decoder argument and packet errors', () => {
   assert.equal(dec.decodeFloat(celt, celt.length, pcm, 480), OPUS_BUFFER_TOO_SMALL);
   assert.equal(dec.decodeFloat(celt, celt.length, pcm, 960), 960);
   assert.equal(dec.decodeFloat(new Uint8Array([(31 << 3) | 3]), 1, pcm, 960), OPUS_INVALID_PACKET);
-  // SILK-only and hybrid packets: not in this stage, and the state is kept.
-  const range = dec.finalRange;
-  for (const toc of [0 << 3, 12 << 3]) {
-    const p = new Uint8Array([toc, 1, 2, 3]);
-    assert.equal(dec.decodeFloat(p, p.length, pcm, 960), OPUS_UNIMPLEMENTED);
-  }
-  assert.equal(dec.finalRange, range);
-  assert.equal(dec.lastPacketDuration, 960);
 });
 
 const NO_REF = `no reference in ${refDir} — run tools/fetch-reference.sh`;

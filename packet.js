@@ -384,6 +384,30 @@ export function parse(data, out = new ParsedPacket(), len = data.length) {
   return parseImpl(data, len, false, out);
 }
 
+const lbrrParsed = new ParsedPacket();
+
+/**
+ * opus_packet_has_lbrr: whether the first SILK frame of a packet carries
+ * in-band FEC (LBRR) data. Returns 1 or 0, or an error code.
+ * @param {Uint8Array} packet
+ * @param {number} [len]
+ */
+export function packetHasLbrr(packet, len = packet.length) {
+  let nbFrames = 1;
+  const packetMode = getMode(packet);
+  if (packetMode === MODE_CELT_ONLY) return 0;
+  const packetFrameSize = getSamplesPerFrame(packet, 48000);
+  if (packetFrameSize > 960) nbFrames = packetFrameSize / 960;
+  const packetStreamChannels = getNbChannels(packet);
+  const ret = parseImpl(packet, len, false, lbrrParsed);
+  if (ret <= 0) return ret;
+  if (lbrrParsed.sizes[0] === 0) return 0;
+  const first = packet[lbrrParsed.frames[0]];
+  let lbrr = (first >> (7 - nbFrames)) & 0x1;
+  if (packetStreamChannels === 2) lbrr = lbrr || ((first >> (6 - 2 * nbFrames)) & 0x1);
+  return lbrr;
+}
+
 // ----------------------------------------------------------- extensions ---
 // Packet extensions carried in the padding of a code 3 packet.
 

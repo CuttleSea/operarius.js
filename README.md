@@ -19,46 +19,66 @@ target runtime.
 
 ## Status
 
-**Stage 2 of 7** — CELT decoder (on top of the Stage 1 range coder and
-packet layer).
+**Stage 3 of 7** — the whole decoder: SILK, hybrid and CELT (on top of the
+Stage 1 range coder and packet layer and the Stage 2 CELT decoder).
 
-- `decoder.js`: `OpusDecoder` — `decodeFloat(packet, len, pcm, frameSize)`
-  decodes an Opus packet into interleaved float PCM as libopus's
-  `opus_decode_float()` does (same return values and errors), and a lost
-  packet (`null`, length 0) runs the packet loss concealment; `finalRange`,
-  `lastPacketDuration`, `reset()`. This stage decodes CELT-only packets
-  (2.5–20 ms frames, so 2.5–120 ms packets, mono and stereo, every CELT
-  bandwidth, output at 8, 12, 16, 24 or 48 kHz); SILK-only and hybrid packets
-  return `OPUS_UNIMPLEMENTED` (-5) and leave the decoder untouched.
-- `celt/`: the CELT decoder ported from the libopus 1.6.1 float build —
-  `tables.js` (the static 48 kHz mode, generated from libopus by
+- `decoder.js`: `OpusDecoder` — `decodeFloat(packet, len, pcm, frameSize,
+  decodeFec)` decodes any Opus packet (all 32 configurations: SILK-only,
+  hybrid and CELT-only, 2.5–60 ms frames, so 2.5–120 ms packets, mono and
+  stereo, output at 8, 12, 16, 24 or 48 kHz) into interleaved float PCM as
+  libopus's `opus_decode_float()` does (same return values and errors). It
+  handles mode switches as libopus does (redundant CELT frames, the
+  transition concealment and cross-fades, the CELT fade-out on a hybrid to
+  SILK switch), decodes in-band FEC (`decodeFec` = 1: the lost frame is
+  rebuilt from the next packet's LBRR data), and conceals a lost packet
+  (`null`, length 0); `setGain()` (`OPUS_SET_GAIN`), `finalRange`,
+  `lastPacketDuration`, `reset()`. `packet.js` adds `packetHasLbrr()`
+  (`opus_packet_has_lbrr`).
+- `silk/`: the SILK decoder ported from libopus 1.6.1 (fixed-point, as in
+  every libopus build) — `tables.js` (generated from libopus by
+  `tools/gen-silk-tables.mjs`), `macros.js` (the fixed-point arithmetic,
+  64-bit products included, exact in 32-bit JavaScript integers),
+  `lpc.js` (NLSF decoding and stabilisation, NLSF to LPC, the stability
+  test), `resampler.js` (to the output rate), `decoder.js` (one channel:
+  side information, excitation, synthesis, concealment, comfort noise) and
+  `silk.js` (`SilkDecoder`: frames, LBRR, stereo prediction).
+- `celt/` (Stage 2): the CELT decoder ported from the libopus 1.6.1 float
+  build — `tables.js` (the static 48 kHz mode, generated from libopus by
   `tools/gen-celt-tables.mjs`), `quant_bands.js` (energy), `rate.js` (bit
   allocation), `bands.js`, `vq.js`, `cwrs.js` (PVQ, spreading, folding,
   stereo, anti-collapse), `kiss_fft.js` + `mdct.js` (inverse MDCT), `celt.js`
   (post-filter), `pitch.js` + `celt_lpc.js` (concealment), `mathops.js`,
   and `celt_decoder.js` (`CeltDecoder`: frame decode, de-emphasis,
-  downsampling, concealment). Float operations are rounded to 32 bits in
-  libopus's order, including the summation order of the SSE/AVX2 kernels
-  the reference x86-64 build runs, so the output is bit-exact with it.
+  downsampling, concealment, adding to the SILK output in hybrid mode).
+  Float operations are rounded to 32 bits in libopus's order, including the
+  summation order of the SSE/AVX2 kernels the reference x86-64 build runs,
+  so the output is bit-exact with it. Nothing depends on the host's byte
+  order.
 - `core/`, `packet.js` (Stage 1): the range encoder and decoder (RFC 6716
   §4.1, §5.1), Laplace coding, the TOC, framing codes 0–3 with padding,
   parsing with libopus's exact errors, and the repacketizer.
 
-Checked against libopus: `tools/celt-reference.mjs` (the Gate 2 harness)
-decodes every CELT-only reference stream and the RFC 8251 vectors that are
-entirely CELT (01, 07, 11) with `decoder.js` and with libopus, compares every
-decode call (return value, final range, float samples) and every CELT frame
-(`ec_tell`, `ec_tell_frac`, range coder state), runs `opus_compare` on the
-output, and does the same on real streams with scripted packet loss and on
-seeded malformed CELT packets.
+Checked against libopus: `tools/opus-reference.mjs` (the Gate 3 harness)
+decodes every reference stream (every decode in the manifest, then every
+stream at every other output rate and channel count), the RFC 8251 test
+vectors (mono and stereo, 48 to 8 kHz; the RFC 6716 set for information),
+real streams with scripted packet loss and FEC recovery, the vectors that
+switch modes, streams spliced from every mode, the decoder gain, and seeded
+malformed SILK and hybrid packets, with `decoder.js` and with libopus. It
+compares every decode call (return value, final range, float samples), runs
+`opus_compare` on the output, and reports the code coverage of the
+transition, redundancy, cross-fade, FEC and concealment code.
+`tools/opus-mutations.mjs` checks that deliberate breaks in the SILK
+decoder, the hybrid layer, the transitions and the FEC path each fail it.
+`tools/celt-reference.mjs` (Gate 2) checks the CELT layer frame by frame;
 `tools/ec-reference.mjs` and `tools/packet-reference.mjs` check the range
 coder and the packet layer symbol by symbol and packet by packet. They use
 small drivers of our own (`tools/drivers/*.c`) that `tools/fetch-reference.sh`
 builds against the reference libopus into `$OPERARIUS_REF/drivers/`; without
 them those tests skip and the tests on the committed fixtures in
 `test/fixtures/` (libopus output for short range coder scripts, synthetic
-packets and synthetic CELT packets — random payloads, no audio; written by
-`tools/gen-fixtures.mjs`) still run.
+packets, synthetic CELT packets and synthetic SILK, hybrid and CELT packets —
+random payloads, no audio; written by `tools/gen-fixtures.mjs`) still run.
 
 ### Reference and test harness
 
@@ -71,6 +91,8 @@ tools/fetch-reference.sh     # libopus + official test vectors: download, verify
 tools/check-vectors.sh       # libopus opus_demo + opus_compare on the 12 official vectors
 node tools/gen-streams.mjs   # test streams for every mode, reference decodes, COVERAGE.md
 node tools/celt-reference.mjs  # Gate 2: the CELT decoder against libopus on every CELT-only stream
+node tools/opus-reference.mjs  # Gate 3: the whole decoder against libopus (SILK, hybrid, CELT, loss, FEC)
+node tools/opus-mutations.mjs  # deliberate breaks must fail the Gate 3 harness
 npm test                     # node --test
 ```
 

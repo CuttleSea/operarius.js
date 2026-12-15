@@ -46,36 +46,58 @@ import { celtAutocorr, celtLpc } from './celt_lpc.js';
 
 const f = Math.fround;
 
-const F64 = new Float64Array(1);
-const U32 = new Uint32Array(F64.buffer);
+/** Whether this host stores typed-array words little-endian (detected once). */
+export const HOST_LITTLE_ENDIAN = new Uint8Array(Uint16Array.of(1).buffer)[0] === 1;
 
 /**
- * fmaf(a, b, c) for float operands, correctly rounded. a*b is exact in
+ * @typedef {{ [index: number]: number }} WordView
+ * A Float64Array-like or Uint32Array-like view (index access only).
+ */
+
+/**
+ * Build fmaf(a, b, c) for float operands, correctly rounded. a*b is exact in
  * double; the sum p + c is formed exactly as s + e (TwoSum) and s is then
  * rounded to odd before the final rounding to float, which avoids the
  * double-rounding error of a plain Math.fround(a*b + c).
- * @param {number} a @param {number} b @param {number} c
+ *
+ * The rounding to odd edits the low bit of s through two views of the same
+ * 8 bytes: f64[0] the double, u32[lo] its low 32-bit word and u32[hi] its high
+ * word. Which index holds which word follows the host's byte order; the
+ * views and indexes are parameters so a test can run the other layout.
+ * @param {WordView} f64 one double
+ * @param {WordView} u32 the same bytes as two 32-bit words
+ * @param {number} lo index of the low word in u32
+ * @param {number} hi index of the high word in u32
+ * @returns {(a: number, b: number, c: number) => number}
  */
-function fma(a, b, c) {
-  const p = a * b;
-  const s = p + c;
-  const bb = s - p;
-  const e = (p - (s - bb)) + (c - bb);
-  if (e === 0 || !Number.isFinite(s)) return f(s);
-  F64[0] = s;
-  const lo = U32[0];
-  if ((lo & 1) === 0) {
-    if ((e > 0) === (s > 0)) {
-      U32[0] = lo + 1;
-    } else if (lo === 0) {
-      U32[0] = 0xffffffff;
-      U32[1] -= 1;
-    } else {
-      U32[0] = lo - 1;
+export function makeFma(f64, u32, lo, hi) {
+  return function fma(a, b, c) {
+    const p = a * b;
+    const s = p + c;
+    const bb = s - p;
+    const e = (p - (s - bb)) + (c - bb);
+    if (e === 0 || !Number.isFinite(s)) return f(s);
+    f64[0] = s;
+    const low = u32[lo];
+    if ((low & 1) === 0) {
+      if ((e > 0) === (s > 0)) {
+        u32[lo] = low + 1;
+      } else if (low === 0) {
+        u32[lo] = 0xffffffff;
+        u32[hi] -= 1;
+      } else {
+        u32[lo] = low - 1;
+      }
     }
-  }
-  return f(F64[0]);
+    return f(f64[0]);
+  };
 }
+
+const F64 = new Float64Array(1);
+const U32 = new Uint32Array(F64.buffer);
+
+/** fmaf on this host (see makeFma). */
+export const fma = makeFma(F64, U32, HOST_LITTLE_ENDIAN ? 0 : 1, HOST_LITTLE_ENDIAN ? 1 : 0);
 
 /**
  * celt_inner_prod (SSE order): four lane sums, then (l0+l2)+(l1+l3), then the tail.

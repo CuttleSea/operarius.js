@@ -5,7 +5,8 @@
 #   * the official RFC 6716 and RFC 8251 test vectors
 #   * the comparison drivers (tools/drivers/*.c) linked against that libopus:
 #     drivers/ecdrv (range coder), drivers/pktdrv (packet layer),
-#     drivers/celttables (CELT tables) and drivers/celtdrv (CELT decoder)
+#     drivers/celttables (CELT tables), drivers/celtdrv (CELT decoder),
+#     drivers/silktables (SILK tables) and drivers/opusdrv (the whole decoder)
 #
 # Usage: tools/fetch-reference.sh [reference-dir]
 #   reference-dir defaults to $OPERARIUS_REF, else ./reference (git-ignored).
@@ -96,13 +97,14 @@ echo "ok           libopus $OPUS_VERSION built: $ref/build/{opus_demo,opus_compa
 
 # --- comparison drivers -----------------------------------------------------
 # Small programs of our own (tools/drivers/*.c) that run libopus's range coder,
-# packet layer and CELT decoder for tools/ec-reference.mjs,
-# tools/packet-reference.mjs, tools/gen-celt-tables.mjs and tools/celt-reference.mjs.
+# packet layer, CELT decoder and whole decoder for tools/ec-reference.mjs,
+# tools/packet-reference.mjs, tools/gen-celt-tables.mjs, tools/celt-reference.mjs,
+# tools/gen-silk-tables.mjs and tools/opus-reference.mjs.
 mkdir -p "$ref/drivers"
 cc=${CC:-cc}
-for d in ecdrv pktdrv celttables celtdrv; do
-  "$cc" -O2 -DHAVE_CONFIG_H -I"$ref/build" -I"$srcdir/include" -I"$srcdir/celt" -I"$srcdir/src" -I"$srcdir" \
+for d in ecdrv pktdrv celttables celtdrv silktables opusdrv; do
+  "$cc" -O2 -DHAVE_CONFIG_H -I"$ref/build" -I"$srcdir/include" -I"$srcdir/celt" -I"$srcdir/silk" -I"$srcdir/src" -I"$srcdir" \
     -o "$ref/drivers/$d" "$here/drivers/$d.c" "$ref/build/.libs/libopus.a" -lm \
     || fail "building drivers/$d failed"
 done
-echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv,celttables,celtdrv}"
+echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv,celttables,celtdrv,silktables,opusdrv}"

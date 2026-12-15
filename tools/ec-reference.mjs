@@ -377,8 +377,9 @@ export function compareBatch(scripts, driver = ecDriver) {
  * @param {Uint8Array} raw ecdrv output
  */
 export function compareOutput(scripts, { jsEnc, decBufs }, raw) {
-  const words = new Uint32Array(raw.buffer, raw.byteOffset, raw.byteLength >> 2);
-  if (raw.byteOffset % 4) throw new Error('ecdrv output is not word-aligned');
+  // ecdrv writes little-endian words: read them as such on any host.
+  const words = new Uint32Array(raw.byteLength >> 2);
+  for (let k = 0; k < words.length; k++) words[k] = (raw[4 * k] | raw[4 * k + 1] << 8 | raw[4 * k + 2] << 16 | raw[4 * k + 3] << 24) >>> 0;
   let p = 0;
   const stats = { scripts: 0, symbols: 0, fuzz: 0, bufferFull: 0, encStates: 0, decStatesJsToLib: 0, decStatesLibToJs: 0, valueChecks: 0, mismatches: /** @type {string[]} */ ([]) };
   for (let i = 0; i < scripts.length; i++) {

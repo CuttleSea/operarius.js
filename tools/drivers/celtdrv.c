@@ -9,7 +9,8 @@
      duration; a packet is first checked with opus_decoder_get_nb_samples()
      as opus_decode24() does. Output is opus_decode_float()'s. For every call
      it writes (little-endian 32-bit words): packet index, call index, return
-     value, OPUS_GET_FINAL_RANGE, then return * channels float samples.
+     value, OPUS_GET_FINAL_RANGE, then return * channels float samples (as
+     their bits, little-endian).
 
    celtdrv celt <channels> <file.bit>
      Runs the CELT layer alone (48 kHz): for every frame of every CELT-only
@@ -30,6 +31,12 @@
 static void wr(unsigned v) {
   unsigned char b[4] = { v, v >> 8, v >> 16, v >> 24 };
   fwrite(b, 1, 4, stdout);
+}
+
+static void wrf(float x) {
+  unsigned v;
+  memcpy(&v, &x, 4);
+  wr(v);
 }
 
 static unsigned be32(const unsigned char *b) {
@@ -82,7 +89,7 @@ static int run_opus(int rate, int ch, const char *path) {
       }
       opus_decoder_ctl(dec, OPUS_GET_FINAL_RANGE(&rng));
       wr(i); wr(fr); wr((unsigned)ret); wr(rng);
-      if (ret > 0) fwrite(out, sizeof(float), (size_t)ret * ch, stdout);
+      for (int k = 0; ret > 0 && k < ret * ch; k++) wrf(out[k]);
     }
     lost_count = 0;
   }
