@@ -19,31 +19,45 @@ target runtime.
 
 ## Status
 
-**Stage 1 of 7** — range coder and packet layer.
+**Stage 2 of 7** — CELT decoder (on top of the Stage 1 range coder and
+packet layer).
 
-- `core/entenc.js`, `core/entdec.js`, `core/entcode.js`: the range encoder
-  and decoder (RFC 6716 §4.1, §5.1): `encode`/`decode`/`update`, binary
-  symbols, `bitLogp`, `icdf`, `icdf16`, `uint`, raw `bits` from the end of
-  the buffer, `tell`/`tellFrac`, `done`, the final range (`rng`).
-- `core/laplace.js`: Laplace coding of CELT energy deltas.
-- `packet.js`: the TOC (mode, bandwidth, frame size, stereo, configuration),
-  framing codes 0–3 with CBR/VBR and padding, parsing with libopus's exact
-  errors (`parse`, `parseImpl`, also self-delimited), frame-count and
-  duration helpers, and the repacketizer (`Repacketizer`, `split`, `join`),
-  which carries packet extensions in the padding through as libopus 1.6.1
-  does.
+- `decoder.js`: `OpusDecoder` — `decodeFloat(packet, len, pcm, frameSize)`
+  decodes an Opus packet into interleaved float PCM as libopus's
+  `opus_decode_float()` does (same return values and errors), and a lost
+  packet (`null`, length 0) runs the packet loss concealment; `finalRange`,
+  `lastPacketDuration`, `reset()`. This stage decodes CELT-only packets
+  (2.5–20 ms frames, so 2.5–120 ms packets, mono and stereo, every CELT
+  bandwidth, output at 8, 12, 16, 24 or 48 kHz); SILK-only and hybrid packets
+  return `OPUS_UNIMPLEMENTED` (-5) and leave the decoder untouched.
+- `celt/`: the CELT decoder ported from the libopus 1.6.1 float build —
+  `tables.js` (the static 48 kHz mode, generated from libopus by
+  `tools/gen-celt-tables.mjs`), `quant_bands.js` (energy), `rate.js` (bit
+  allocation), `bands.js`, `vq.js`, `cwrs.js` (PVQ, spreading, folding,
+  stereo, anti-collapse), `kiss_fft.js` + `mdct.js` (inverse MDCT), `celt.js`
+  (post-filter), `pitch.js` + `celt_lpc.js` (concealment), `mathops.js`,
+  and `celt_decoder.js` (`CeltDecoder`: frame decode, de-emphasis,
+  downsampling, concealment). Float operations are rounded to 32 bits in
+  libopus's order, including the summation order of the SSE/AVX2 kernels
+  the reference x86-64 build runs, so the output is bit-exact with it.
+- `core/`, `packet.js` (Stage 1): the range encoder and decoder (RFC 6716
+  §4.1, §5.1), Laplace coding, the TOC, framing codes 0–3 with padding,
+  parsing with libopus's exact errors, and the repacketizer.
 
-Checked against libopus symbol by symbol: `tools/ec-reference.mjs` runs
-seeded random symbol scripts through both and compares the coder state after
-every symbol and the final bytes, encoding and decoding in both directions;
-`tools/packet-reference.mjs` compares parsing, the helpers and the
-repacketizer packet by packet on every reference stream and test vector and
-on random packets. Both use two small drivers of our own
-(`tools/drivers/ecdrv.c`, `pktdrv.c`) that `tools/fetch-reference.sh` builds
-against the reference libopus into `$OPERARIUS_REF/drivers/`; without them
-those tests skip
-and the tests on the committed fixtures in `test/fixtures/` (libopus output
-for short scripts and synthetic packets, no audio; written by
+Checked against libopus: `tools/celt-reference.mjs` (the Gate 2 harness)
+decodes every CELT-only reference stream and the RFC 8251 vectors that are
+entirely CELT (01, 07, 11) with `decoder.js` and with libopus, compares every
+decode call (return value, final range, float samples) and every CELT frame
+(`ec_tell`, `ec_tell_frac`, range coder state), runs `opus_compare` on the
+output, and does the same on real streams with scripted packet loss and on
+seeded malformed CELT packets.
+`tools/ec-reference.mjs` and `tools/packet-reference.mjs` check the range
+coder and the packet layer symbol by symbol and packet by packet. They use
+small drivers of our own (`tools/drivers/*.c`) that `tools/fetch-reference.sh`
+builds against the reference libopus into `$OPERARIUS_REF/drivers/`; without
+them those tests skip and the tests on the committed fixtures in
+`test/fixtures/` (libopus output for short range coder scripts, synthetic
+packets and synthetic CELT packets — random payloads, no audio; written by
 `tools/gen-fixtures.mjs`) still run.
 
 ### Reference and test harness
@@ -56,6 +70,7 @@ committed. It lives in `reference/` (git-ignored), or wherever
 tools/fetch-reference.sh     # libopus + official test vectors: download, verify SHA-256, build; comparison drivers
 tools/check-vectors.sh       # libopus opus_demo + opus_compare on the 12 official vectors
 node tools/gen-streams.mjs   # test streams for every mode, reference decodes, COVERAGE.md
+node tools/celt-reference.mjs  # Gate 2: the CELT decoder against libopus on every CELT-only stream
 npm test                     # node --test
 ```
 
