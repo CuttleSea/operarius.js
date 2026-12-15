@@ -3,8 +3,9 @@
 # the operarius.js test harness:
 #   * libopus (float build): opus_demo + opus_compare
 #   * the official RFC 6716 and RFC 8251 test vectors
-#   * the Stage 1 comparison drivers (tools/drivers/*.c) linked against that
-#     libopus: drivers/ecdrv (range coder) and drivers/pktdrv (packet layer)
+#   * the comparison drivers (tools/drivers/*.c) linked against that libopus:
+#     drivers/ecdrv (range coder), drivers/pktdrv (packet layer),
+#     drivers/celttables (CELT tables) and drivers/celtdrv (CELT decoder)
 #
 # Usage: tools/fetch-reference.sh [reference-dir]
 #   reference-dir defaults to $OPERARIUS_REF, else ./reference (git-ignored).
@@ -94,13 +95,14 @@ fi
 echo "ok           libopus $OPUS_VERSION built: $ref/build/{opus_demo,opus_compare}"
 
 # --- comparison drivers -----------------------------------------------------
-# Small programs of our own (tools/drivers/*.c) that run libopus's range coder
-# and packet layer for tools/ec-reference.mjs and tools/packet-reference.mjs.
+# Small programs of our own (tools/drivers/*.c) that run libopus's range coder,
+# packet layer and CELT decoder for tools/ec-reference.mjs,
+# tools/packet-reference.mjs, tools/gen-celt-tables.mjs and tools/celt-reference.mjs.
 mkdir -p "$ref/drivers"
 cc=${CC:-cc}
-for d in ecdrv pktdrv; do
+for d in ecdrv pktdrv celttables celtdrv; do
   "$cc" -O2 -DHAVE_CONFIG_H -I"$ref/build" -I"$srcdir/include" -I"$srcdir/celt" -I"$srcdir/src" -I"$srcdir" \
     -o "$ref/drivers/$d" "$here/drivers/$d.c" "$ref/build/.libs/libopus.a" -lm \
     || fail "building drivers/$d failed"
 done
-echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv}"
+echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv,celttables,celtdrv}"
