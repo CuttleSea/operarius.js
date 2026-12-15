@@ -19,8 +19,37 @@ target runtime.
 
 ## Status
 
-**Stage 3 of 7** — the whole decoder: SILK, hybrid and CELT (on top of the
-Stage 1 range coder and packet layer and the Stage 2 CELT decoder).
+**Stage 4 of 7** — the CELT-only encoder (on top of the Stage 3 decoder:
+SILK, hybrid and CELT, the Stage 2 CELT decoder, and the Stage 1 range coder
+and packet layer).
+
+- `encoder.js`: `OpusEncoder({ channels, bitrate, frameMs, vbr })` —
+  `encode(channels)` takes one `Float32Array` of 48 kHz samples per channel
+  (mono or stereo, 2.5, 5, 10 or 20 ms) and returns one CELT-only fullband
+  Opus packet (code 0; CBR packets are padded to size with code 3, as
+  libopus does). `bitrate` is in bit/s (clamped to 500–750000 per channel as
+  `OPUS_SET_BITRATE` does), `'auto'` or `'max'`; `vbr` is `true`, `false`
+  (CBR) or `'constrained'` (the default). `encodeInto(channels, out)`
+  writes into a caller's buffer without allocating; `setBitrate()`,
+  `reset()`, `finalRange`, `lookahead` (120 samples). It is libopus 1.6.1's
+  `opus_encode_float()` for `OPUS_APPLICATION_RESTRICTED_CELT` at
+  complexity 10 with the tonality analysis off: DC rejection, the non-finite
+  input guard, the stereo width and fade, CBR/VBR/constrained VBR. Bad
+  options and input throw `TypeError` or `RangeError`; NaN, infinite and
+  huge samples are handled as libopus handles them.
+- `celt/celt_encoder.js` (`CeltEncoder`: transient and tone analysis,
+  pre-filter with pitch search, forward MDCT, band energies, TF analysis,
+  dynamic allocation, spreading, intensity and dual stereo, allocation trim,
+  the VBR target and reservoir, anti-collapse), `celt/bands_enc.js` (band
+  quantisation with the stereo angle search), and encoder parts added to
+  `quant_bands.js` (coarse energy with the intra/inter two-pass choice, fine
+  energy, finalisation), `vq.js` (PVQ search), `cwrs.js`, `rate.js`,
+  `mdct.js` (forward MDCT), `pitch.js`, `mathops.js` and `core/entenc.js`.
+  Ported from the libopus 1.6.1 float build with the same float rounding,
+  so with the reference build's PVQ search (see below) the packets are
+  byte-identical to libopus's.
+- SILK and hybrid encoding, DTX, in-band FEC and the tonality analysis are
+  not part of this stage.
 
 - `decoder.js`: `OpusDecoder` — `decodeFloat(packet, len, pcm, frameSize,
   decodeFec)` decodes any Opus packet (all 32 configurations: SILK-only,
@@ -58,7 +87,24 @@ Stage 1 range coder and packet layer and the Stage 2 CELT decoder).
   §4.1, §5.1), Laplace coding, the TOC, framing codes 0–3 with padding,
   parsing with libopus's exact errors, and the repacketizer.
 
-Checked against libopus: `tools/opus-reference.mjs` (the Gate 3 harness)
+Checked against libopus: `tools/encoder-reference.mjs` (the Gate 4 harness)
+encodes generated signals and excerpts of freely licensed recordings in every
+frame size, mono and stereo, CBR, VBR and constrained VBR, from 6 to
+510 kbit/s and at the clamped and automatic bitrates, and hostile input (NaN,
+infinities, huge, denormal and DC samples). libopus must decode every packet
+(no error, the right sample count, the encoder's final range), `decoder.js`
+must decode it bit-exactly like libopus, and with the PVQ search of the
+reference x86-64 build installed every packet must be byte-identical to
+libopus's. That search uses the CPU's approximate reciprocals (`rcpps`,
+`rsqrtps`), which x86 does not specify bit for bit, so the library ships the
+portable search (libopus's `op_pvq_search_c`, checked vector by vector) and
+the harness emulates the SSE2 one from tables the driver reads on the
+reference machine (`tools/pvq-sse2.mjs`). It also prints a quality table
+(SNR, segmental SNR, log-spectral distance and `opus_compare`, with the
+actual bitrate) against libopus's own encoder, for information.
+`tools/encoder-mutations.mjs` checks that deliberate breaks in the encoder
+each fail it.
+`tools/opus-reference.mjs` (the Gate 3 harness)
 decodes every reference stream (every decode in the manifest, then every
 stream at every other output rate and channel count), the RFC 8251 test
 vectors (mono and stereo, 48 to 8 kHz; the RFC 6716 set for information),
@@ -87,12 +133,14 @@ committed. It lives in `reference/` (git-ignored), or wherever
 `OPERARIUS_REF` points.
 
 ```sh
-tools/fetch-reference.sh     # libopus + official test vectors: download, verify SHA-256, build; comparison drivers
+tools/fetch-reference.sh     # libopus + official test vectors + test audio: download, verify SHA-256, build; comparison drivers
 tools/check-vectors.sh       # libopus opus_demo + opus_compare on the 12 official vectors
 node tools/gen-streams.mjs   # test streams for every mode, reference decodes, COVERAGE.md
 node tools/celt-reference.mjs  # Gate 2: the CELT decoder against libopus on every CELT-only stream
 node tools/opus-reference.mjs  # Gate 3: the whole decoder against libopus (SILK, hybrid, CELT, loss, FEC)
 node tools/opus-mutations.mjs  # deliberate breaks must fail the Gate 3 harness
+node tools/encoder-reference.mjs  # Gate 4: the encoder against libopus (decode, byte identity, hostile input, quality)
+node tools/encoder-mutations.mjs  # deliberate breaks must fail the Gate 4 harness
 npm test                     # node --test
 ```
 
@@ -115,6 +163,12 @@ npm test                     # node --test
   with deliberately malformed packets, and opus_demo's forced-mode switching
   tests. It stores libopus's decodes next to each stream and writes
   `streams/COVERAGE.md`, derived by parsing every generated packet.
+- The encoder gate's test audio is two freely licensed film soundtracks
+  from the Blender Foundation (Sintel trailer, Tears of Steel; Creative
+  Commons Attribution 3.0), as mirrored at `media.xiph.org`, pinned by
+  SHA-256 in `tools/reference.conf`; the harness reads short excerpts with
+  its own small FLAC reader (`tools/flac.mjs`, MD5-checked). No audio is
+  committed.
 - Tests that need the reference skip when it is absent.
 
 ## Licence

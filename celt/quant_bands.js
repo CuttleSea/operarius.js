@@ -35,9 +35,11 @@
 // Band energy decoding (RFC 6716 §4.3.2): coarse energy with time and
 // frequency prediction, fine energy, and the final fine bits.
 
-import { laplaceDecode } from '../core/laplace.js';
-import { BETA_COEF, BETA_INTRA, E_PROB_MODEL, MODE, PRED_COEF } from './tables.js';
+import { laplaceDecode, laplaceEncode } from '../core/laplace.js';
+import { EcEnc } from '../core/entenc.js';
+import { BETA_COEF, BETA_INTRA, E_MEANS, E_PROB_MODEL, MODE, PRED_COEF } from './tables.js';
 import { MAX_FINE_BITS } from './rate.js';
+import { celtLog2 } from './mathops.js';
 
 /** @typedef {import('../core/entdec.js').EcDec} EcDec */
 
@@ -146,4 +148,268 @@ export function unquantEnergyFinalise(start, end, oldEBands, fineQuant, finePrio
       } while (++c < C);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Encoder side
+
+const PREV_E = new Float32Array(2);
+
+/**
+ * loss_distortion: how far the energies moved since the last frame.
+ * @param {Float32Array} eBands
+ * @param {Float32Array} oldEBands
+ * @param {number} start
+ * @param {number} end
+ * @param {number} C
+ */
+function lossDistortion(eBands, oldEBands, start, end, C) {
+  let dist = 0;
+  let c = 0;
+  do {
+    for (let i = start; i < end; i++) {
+      const d = f(eBands[i + c * NB_EBANDS] - oldEBands[i + c * NB_EBANDS]);
+      dist = f(dist + f(d * d));
+    }
+  } while (++c < C);
+  return 200 < dist ? 200 : dist;
+}
+
+/**
+ * quant_coarse_energy_impl: one pass of the coarse energy (intra or inter).
+ * @param {number} start
+ * @param {number} end
+ * @param {Float32Array} eBands
+ * @param {Float32Array} oldEBands updated
+ * @param {number} budget
+ * @param {number} tell
+ * @param {number} prob offset of the model in E_PROB_MODEL
+ * @param {Float32Array} error
+ * @param {EcEnc} enc
+ * @param {number} C
+ * @param {number} LM
+ * @param {number} intra
+ * @param {number} maxDecay
+ * @returns {number} the badness (how much the coded values were clamped)
+ */
+function quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, prob, error, enc, C, LM, intra, maxDecay) {
+  let badness = 0;
+  PREV_E[0] = 0;
+  PREV_E[1] = 0;
+  if (tell + 3 <= budget) enc.bitLogp(intra, 3);
+  let coef, beta;
+  if (intra) {
+    coef = 0;
+    beta = BETA_INTRA[0];
+  } else {
+    beta = BETA_COEF[LM];
+    coef = PRED_COEF[LM];
+  }
+  // Encode at a fixed coarse resolution
+  for (let i = start; i < end; i++) {
+    let c = 0;
+    do {
+      const k = i + c * NB_EBANDS;
+      const x = eBands[k];
+      const oldE = -9 > oldEBands[k] ? -9 : oldEBands[k];
+      const fv = f(f(x - f(coef * oldE)) - PREV_E[c]);
+      // Rounding to nearest integer here is really important!
+      let qi = Math.floor(f(0.5 + fv));
+      const decayBound = f((-28 > oldEBands[k] ? -28 : oldEBands[k]) - maxDecay);
+      // Prevent the energy from going down too quickly (e.g. for bands
+      // that have just one bin)
+      if (qi < 0 && x < decayBound) {
+        qi += Math.trunc(f(decayBound - x));
+        if (qi > 0) qi = 0;
+      }
+      const qi0 = qi;
+      // If we don't have enough bits to encode all the energy, just assume
+      // something safe.
+      tell = enc.tell();
+      const bitsLeft = budget - tell - 3 * C * (end - i);
+      if (i !== start && bitsLeft < 30) {
+        if (bitsLeft < 24) qi = Math.min(1, qi);
+        if (bitsLeft < 16) qi = Math.max(-1, qi);
+      }
+      if (budget - tell >= 15) {
+        const pi = 2 * Math.min(i, 20);
+        qi = laplaceEncode(enc, qi, E_PROB_MODEL[prob + pi] << 7, E_PROB_MODEL[prob + pi + 1] << 6);
+      } else if (budget - tell >= 2) {
+        qi = Math.max(-1, Math.min(qi, 1));
+        enc.icdf((2 * qi) ^ -(qi < 0 ? 1 : 0), SMALL_ENERGY_ICDF, 2);
+      } else if (budget - tell >= 1) {
+        qi = Math.min(0, qi);
+        enc.bitLogp(-qi, 1);
+      } else {
+        qi = -1;
+      }
+      error[k] = f(fv - qi);
+      badness += Math.abs(qi0 - qi);
+      const q = qi;
+      oldEBands[k] = f(f(f(coef * oldE) + PREV_E[c]) + q);
+      PREV_E[c] = f(f(PREV_E[c] + q) - f(beta * q));
+    } while (++c < C);
+  }
+  return badness;
+}
+
+/** Scratch of quantCoarseEnergy. */
+export class CoarseScratch {
+  constructor() {
+    this.oldIntra = new Float32Array(2 * NB_EBANDS);
+    this.errorIntra = new Float32Array(2 * NB_EBANDS);
+    this.startState = new EcEnc(new Uint8Array(0), 0);
+    this.intraState = new EcEnc(new Uint8Array(0), 0);
+    this.intraBits = new Uint8Array(1275);
+  }
+}
+
+/**
+ * quant_coarse_energy: code the coarse band energies, choosing between intra
+ * and inter (time-predicted) coding (two passes when twoPass is set).
+ * @param {number} start
+ * @param {number} end
+ * @param {number} effEnd
+ * @param {Float32Array} eBands
+ * @param {Float32Array} oldEBands
+ * @param {number} budget
+ * @param {Float32Array} error
+ * @param {EcEnc} enc
+ * @param {number} C
+ * @param {number} LM
+ * @param {number} nbAvailableBytes
+ * @param {number} forceIntra
+ * @param {Float32Array} delayedIntra one entry, updated
+ * @param {number} twoPass
+ * @param {number} lossRate
+ * @param {CoarseScratch} s
+ */
+export function quantCoarseEnergy(start, end, effEnd, eBands, oldEBands, budget, error, enc, C, LM,
+  nbAvailableBytes, forceIntra, delayedIntra, twoPass, lossRate, s) {
+  let intra = forceIntra || (!twoPass && delayedIntra[0] > 2 * C * (end - start) && nbAvailableBytes > (end - start) * C) ? 1 : 0;
+  const intraBias = Math.trunc(f(f(f(f(budget) * delayedIntra[0]) * lossRate) / (C * 512)));
+  const newDistortion = lossDistortion(eBands, oldEBands, start, effEnd, C);
+  const tell = enc.tell();
+  if (tell + 3 > budget) twoPass = intra = 0;
+  let maxDecay = 16;
+  if (end - start > 10) {
+    const d = f(0.125 * nbAvailableBytes);
+    maxDecay = maxDecay < d ? maxDecay : d;
+  }
+  const startState = s.startState;
+  startState.copyFrom(enc);
+  const oldIntra = s.oldIntra;
+  const errorIntra = s.errorIntra;
+  oldIntra.set(oldEBands.subarray(0, C * NB_EBANDS));
+  let badness1 = 0;
+  if (twoPass || intra) {
+    badness1 = quantCoarseEnergyImpl(start, end, eBands, oldIntra, budget, tell, (LM * 2 + 1) * 42, errorIntra, enc, C, LM, 1, maxDecay);
+  }
+  if (!intra) {
+    const tellIntra = enc.tellFrac();
+    const intraState = s.intraState;
+    intraState.copyFrom(enc);
+    const nstartBytes = startState.rangeBytes();
+    const nintraBytes = intraState.rangeBytes();
+    const buf = intraState.buf;
+    // Copy bits from intra bit-stream
+    s.intraBits.set(buf.subarray(nstartBytes, nintraBytes));
+    enc.copyFrom(startState);
+    const badness2 = quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, (LM * 2 + intra) * 42, error, enc, C, LM, 0, maxDecay);
+    if (twoPass && (badness1 < badness2 || (badness1 === badness2 && enc.tellFrac() + intraBias > tellIntra))) {
+      enc.copyFrom(intraState);
+      // Copy intra bits to bit-stream
+      buf.set(s.intraBits.subarray(0, nintraBytes - nstartBytes), nstartBytes);
+      oldEBands.set(oldIntra.subarray(0, C * NB_EBANDS));
+      error.set(errorIntra.subarray(0, C * NB_EBANDS));
+      intra = 1;
+    }
+  } else {
+    oldEBands.set(oldIntra.subarray(0, C * NB_EBANDS));
+    error.set(errorIntra.subarray(0, C * NB_EBANDS));
+  }
+  if (intra) delayedIntra[0] = newDistortion;
+  else delayedIntra[0] = f(f(f(PRED_COEF[LM] * PRED_COEF[LM]) * delayedIntra[0]) + newDistortion);
+}
+
+/**
+ * quant_fine_energy (prev_quant = NULL)
+ * @param {number} start
+ * @param {number} end
+ * @param {Float32Array} oldEBands
+ * @param {Float32Array} error
+ * @param {Int32Array} extraQuant
+ * @param {EcEnc} enc
+ * @param {number} C
+ */
+export function quantFineEnergy(start, end, oldEBands, error, extraQuant, enc, C) {
+  // Encode finer resolution
+  for (let i = start; i < end; i++) {
+    const eq = extraQuant[i];
+    const extra = (1 << eq) << 16 >> 16;
+    if (eq <= 0) continue;
+    if (enc.tell() + C * eq > enc.storage * 8) continue;
+    let c = 0;
+    do {
+      const k = i + c * NB_EBANDS;
+      let q2 = Math.floor(f(f(error[k] + 0.5) * extra));
+      if (q2 > extra - 1) q2 = extra - 1;
+      if (q2 < 0) q2 = 0;
+      enc.bits(q2, eq);
+      let offset = f(f(f(f(q2 + 0.5) * (1 << (14 - eq))) * (1 / 16384)) - 0.5);
+      offset = f(offset * f((1 << 14) * (1 / 16384)));
+      oldEBands[k] = f(oldEBands[k] + offset);
+      error[k] = f(error[k] - offset);
+    } while (++c < C);
+  }
+}
+
+/**
+ * quant_energy_finalise: spend the bits left over on one more fine bit per
+ * band, by priority.
+ * @param {number} start
+ * @param {number} end
+ * @param {Float32Array} oldEBands
+ * @param {Float32Array} error
+ * @param {Int32Array} fineQuant
+ * @param {Int32Array} finePriority
+ * @param {number} bitsLeft
+ * @param {EcEnc} enc
+ * @param {number} C
+ */
+export function quantEnergyFinalise(start, end, oldEBands, error, fineQuant, finePriority, bitsLeft, enc, C) {
+  // Use up the remaining bits
+  for (let prio = 0; prio < 2; prio++) {
+    for (let i = start; i < end && bitsLeft >= C; i++) {
+      if (fineQuant[i] >= MAX_FINE_BITS || finePriority[i] !== prio) continue;
+      let c = 0;
+      do {
+        const k = i + c * NB_EBANDS;
+        const q2 = error[k] < 0 ? 0 : 1;
+        enc.bits(q2, 1);
+        const offset = f(f(f(q2 - 0.5) * (1 << (14 - fineQuant[i] - 1))) * (1 / 16384));
+        oldEBands[k] = f(oldEBands[k] + offset);
+        error[k] = f(error[k] - offset);
+        bitsLeft--;
+      } while (++c < C);
+    }
+  }
+}
+
+/**
+ * amp2Log2: band amplitudes to log2 energies relative to the band means.
+ * @param {number} effEnd
+ * @param {number} end
+ * @param {Float32Array} bandE
+ * @param {Float32Array} bandLogE
+ * @param {number} C
+ */
+export function amp2Log2(effEnd, end, bandE, bandLogE, C) {
+  let c = 0;
+  do {
+    for (let i = 0; i < effEnd; i++) {
+      bandLogE[i + c * NB_EBANDS] = f(celtLog2(bandE[i + c * NB_EBANDS]) - E_MEANS[i]);
+    }
+    for (let i = effEnd; i < end; i++) bandLogE[c * NB_EBANDS + i] = -14;
+  } while (++c < C);
 }

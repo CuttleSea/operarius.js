@@ -155,3 +155,92 @@ export function celtUdiv(n, d) {
 export function celtSudiv(n, d) {
   return (n / d) | 0;
 }
+
+const LOG2_X_NORM = new Float32Array([
+  1.000000000000000000000000000, 8.88888895511627197265625e-01,
+  8.00000000000000000000000e-01, 7.27272748947143554687500e-01,
+  6.66666686534881591796875e-01, 6.15384638309478759765625e-01,
+  5.71428596973419189453125e-01, 5.33333361148834228515625e-01,
+]);
+const LOG2_Y_NORM = new Float32Array([
+  0.0000000000000000000000000000, 1.699250042438507080078125e-01,
+  3.219280838966369628906250e-01, 4.594316184520721435546875e-01,
+  5.849624872207641601562500e-01, 7.004396915435791015625000e-01,
+  8.073549270629882812500000e-01, 9.068905711174011230468750e-01,
+]);
+const LOG2_A0 = f(8.74628424644470214843750000e-02);
+const LOG2_A1 = f(1.357829570770263671875000000000);
+const LOG2_A2 = f(-6.3897705078125000000000000e-01);
+const LOG2_A3 = f(4.01971250772476196289062500e-01);
+const LOG2_A4 = f(-2.8415444493293762207031250e-01);
+const U32F = new Uint32Array(F32.buffer);
+
+/**
+ * celt_log2: log2(x) from the exponent and a polynomial on the mantissa
+ * (the float build's bit manipulation, applied to any input as libopus does).
+ * @param {number} x a float
+ */
+export function celtLog2(x) {
+  F32[0] = x;
+  const bits = U32F[0];
+  const integer = (bits >>> 23) - 127;
+  U32F[0] = (bits - (integer << 23)) >>> 0;
+  const idx = (U32F[0] >>> 20) & 0x7;
+  const m = f(f(F32[0] * LOG2_X_NORM[idx]) - 1.0625);
+  const p = f(LOG2_A0 + f(m * f(LOG2_A1 + f(m * f(LOG2_A2 + f(m * f(LOG2_A3 + f(m * LOG2_A4))))))));
+  return f(f(integer + p) + LOG2_Y_NORM[idx]);
+}
+
+const ATAN_2_OVER_PI = f(0.636619772367581);
+const ATAN_A03 = f(-3.3331659436225891113281250000e-01);
+const ATAN_A05 = f(1.99627041816711425781250000000e-01);
+const ATAN_A07 = f(-1.3976582884788513183593750000e-01);
+const ATAN_A09 = f(9.79423448443412780761718750000e-02);
+const ATAN_A11 = f(-5.7773590087890625000000000000e-02);
+const ATAN_A13 = f(2.30401363223791122436523437500e-02);
+const ATAN_A15 = f(-4.3554059229791164398193359375e-03);
+
+/**
+ * celt_atan_norm: atan(x) * 2/pi for x in [0, 1].
+ * @param {number} x
+ */
+function celtAtanNorm(x) {
+  const xs = f(x * x);
+  let p = f(ATAN_A13 + f(xs * ATAN_A15));
+  p = f(ATAN_A11 + f(xs * p));
+  p = f(ATAN_A09 + f(xs * p));
+  p = f(ATAN_A07 + f(xs * p));
+  p = f(ATAN_A05 + f(xs * p));
+  p = f(ATAN_A03 + f(xs * p));
+  return f(ATAN_2_OVER_PI * f(x + f(f(x * xs) * p)));
+}
+
+const TINY_NORM = f(1e-18);
+
+/**
+ * celt_atan2p_norm: atan2(y, x) * 2/pi for x, y >= 0.
+ * @param {number} y
+ * @param {number} x
+ */
+export function celtAtan2pNorm(y, x) {
+  // For very small values, we don't care about the answer.
+  if (f(f(x * x) + f(y * y)) < TINY_NORM) return 0;
+  if (y < x) return celtAtanNorm(f(y / x));
+  return f(1 - celtAtanNorm(f(x / y)));
+}
+
+/**
+ * celt_maxabs16: the largest magnitude in x[o..o+len).
+ * @param {Float32Array} x @param {number} o
+ * @param {number} len
+ */
+export function celtMaxabs16(x, o, len) {
+  let maxval = 0;
+  let minval = 0;
+  for (let i = 0; i < len; i++) {
+    const v = x[o + i];
+    maxval = maxval > v ? maxval : v;
+    minval = minval < v ? minval : v;
+  }
+  return maxval > -minval ? maxval : -minval;
+}

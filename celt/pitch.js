@@ -350,3 +350,128 @@ export function pitchSearch(xLp, xo, y, yo, len, maxPitch, s) {
   }
   return 2 * best[0] - offset;
 }
+
+/**
+ * dual_inner_prod (SSE order): x.y01 and x.y02, each summed as celt_inner_prod.
+ * @param {Float32Array} x @param {number} xo
+ * @param {number} y01 offset of the first vector in x's array
+ * @param {number} y02 offset of the second vector in x's array
+ * @param {number} n
+ * @param {Float32Array} out out[0] = x.y01, out[1] = x.y02
+ */
+export function dualInnerProd(x, xo, y01, y02, n, out) {
+  out[0] = celtInnerProd(x, xo, x, y01, n);
+  out[1] = celtInnerProd(x, xo, x, y02, n);
+}
+
+/**
+ * compute_pitch_gain
+ * @param {number} xy @param {number} xx @param {number} yy
+ */
+function computePitchGain(xy, xx, yy) {
+  return f(xy / f(Math.sqrt(f(1 + f(xx * yy)))));
+}
+
+const SECOND_CHECK = new Int32Array([0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2]);
+const DUAL = new Float32Array(2);
+const XC3 = new Float32Array(3);
+
+/**
+ * remove_doubling: check the submultiples of the pitch period found by
+ * pitchSearch and return the pitch gain; the (possibly corrected) period is
+ * left in out[0].
+ * @param {Float32Array} x the decimated signal (pitch_buf)
+ * @param {number} maxperiod
+ * @param {number} minperiod
+ * @param {number} N
+ * @param {Int32Array} T0io in: the period from pitchSearch; out: the period
+ * @param {number} prevPeriod
+ * @param {number} prevGain
+ * @param {Float32Array} yyLookup at least maxperiod/2 + 1 entries
+ * @returns {number} the gain
+ */
+export function removeDoubling(x, maxperiod, minperiod, N, T0io, prevPeriod, prevGain, yyLookup) {
+  const minperiod0 = minperiod;
+  maxperiod = (maxperiod / 2) | 0;
+  minperiod = (minperiod / 2) | 0;
+  T0io[0] = (T0io[0] / 2) | 0;
+  prevPeriod = (prevPeriod / 2) | 0;
+  N = (N / 2) | 0;
+  const xo = maxperiod;
+  if (T0io[0] >= maxperiod) T0io[0] = maxperiod - 1;
+  let T = T0io[0];
+  const T0 = T;
+  dualInnerProd(x, xo, xo, xo - T0, N, DUAL);
+  const xx = DUAL[0];
+  let xy = DUAL[1];
+  yyLookup[0] = xx;
+  let yy = xx;
+  for (let i = 1; i <= maxperiod; i++) {
+    yy = f(f(yy + f(x[xo - i] * x[xo - i])) - f(x[xo + N - i] * x[xo + N - i]));
+    yyLookup[i] = 0 > yy ? 0 : yy;
+  }
+  yy = yyLookup[T0];
+  let bestXy = xy;
+  let bestYy = yy;
+  const g0 = computePitchGain(xy, xx, yy);
+  let g = g0;
+  // Look for any pitch at T/k
+  for (let k = 2; k <= 15; k++) {
+    const T1 = celtUdivPitch(2 * T0 + k, 2 * k);
+    if (T1 < minperiod) break;
+    // Look for another strong correlation at T1b
+    let T1b;
+    if (k === 2) {
+      if (T1 + T0 > maxperiod) T1b = T0;
+      else T1b = T0 + T1;
+    } else {
+      T1b = celtUdivPitch(2 * SECOND_CHECK[k] * T0 + k, 2 * k);
+    }
+    dualInnerProd(x, xo, xo - T1, xo - T1b, N, DUAL);
+    xy = f(0.5 * f(DUAL[0] + DUAL[1]));
+    yy = f(0.5 * f(yyLookup[T1] + yyLookup[T1b]));
+    const g1 = computePitchGain(xy, xx, yy);
+    let cont;
+    if (Math.abs(T1 - prevPeriod) <= 1) cont = prevGain;
+    else if (Math.abs(T1 - prevPeriod) <= 2 && 5 * k * k < T0) cont = f(0.5 * prevGain);
+    else cont = 0;
+    let thresh = f(f(f(0.7) * g0) - cont);
+    thresh = f(0.3) > thresh ? f(0.3) : thresh;
+    // Bias against very high pitch (very short period) to avoid false-positives
+    // due to short-term correlation
+    if (T1 < 3 * minperiod) {
+      thresh = f(f(f(0.85) * g0) - cont);
+      thresh = f(0.4) > thresh ? f(0.4) : thresh;
+    } else if (T1 < 2 * minperiod) {
+      thresh = f(f(f(0.9) * g0) - cont);
+      thresh = f(0.5) > thresh ? f(0.5) : thresh;
+    }
+    if (g1 > thresh) {
+      bestXy = xy;
+      bestYy = yy;
+      T = T1;
+      g = g1;
+    }
+  }
+  bestXy = 0 > bestXy ? 0 : bestXy;
+  let pg;
+  if (bestYy <= bestXy) pg = 1;
+  else pg = f(bestXy / f(bestYy + 1));
+  for (let k = 0; k < 3; k++) XC3[k] = celtInnerProd(x, xo, x, xo - (T + k - 1), N);
+  let offset;
+  if (f(XC3[2] - XC3[0]) > f(f(0.7) * f(XC3[1] - XC3[0]))) offset = 1;
+  else if (f(XC3[0] - XC3[2]) > f(f(0.7) * f(XC3[1] - XC3[2]))) offset = -1;
+  else offset = 0;
+  if (pg > g) pg = g;
+  T0io[0] = 2 * T + offset;
+  if (T0io[0] < minperiod0) T0io[0] = minperiod0;
+  return pg;
+}
+
+/**
+ * celt_udiv for small non-negative operands.
+ * @param {number} n @param {number} d
+ */
+function celtUdivPitch(n, d) {
+  return Math.floor(n / d);
+}

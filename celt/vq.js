@@ -34,11 +34,12 @@
 
 // PVQ decoding (alg_unquant), spreading rotations and renormalisation.
 
-import { decodePulses } from './cwrs.js';
-import { celtCosNorm, celtUdiv } from './mathops.js';
+import { decodePulses, encodePulses } from './cwrs.js';
+import { celtAtan2pNorm, celtCosNorm, celtUdiv } from './mathops.js';
 import { celtInnerProd } from './pitch.js';
 
 /** @typedef {import('../core/entdec.js').EcDec} EcDec */
+/** @typedef {import('../core/entenc.js').EcEnc} EcEnc */
 
 const f = Math.fround;
 
@@ -176,4 +177,182 @@ export function renormaliseVector(X, xo, N, gain) {
   const E = f(EPSILON + celtInnerProd(X, xo, X, xo, N));
   const g = f(f(1 / f(Math.sqrt(E))) * gain);
   for (let i = 0; i < N; i++) X[xo + i] = f(g * X[xo + i]);
+}
+
+/** The largest band, in coefficients (8 short blocks of band 20), plus 3. */
+const MAX_PVQ = 8 * (100 - 78) + 3;
+const PVQ_Y = new Float32Array(MAX_PVQ);
+const PVQ_SIGN = new Int32Array(MAX_PVQ);
+
+/**
+ * op_pvq_search (libopus's portable C version): the pulse vector of K pulses
+ * closest in direction to X. X is left as |X| (as in libopus). Returns the
+ * float energy sum(iy^2) accumulated the way the search does.
+ * @param {Float32Array} X @param {number} xo
+ * @param {Int32Array} iy N entries out
+ * @param {number} K
+ * @param {number} N
+ * @returns {number}
+ */
+export function opPvqSearchC(X, xo, iy, K, N) {
+  const y = PVQ_Y;
+  const signx = PVQ_SIGN;
+  // Get rid of the sign
+  let sum = 0;
+  let j = 0;
+  do {
+    signx[j] = X[xo + j] < 0 ? 1 : 0;
+    X[xo + j] = Math.abs(X[xo + j]);
+    iy[j] = 0;
+    y[j] = 0;
+  } while (++j < N);
+  let xy = 0;
+  let yy = 0;
+  let pulsesLeft = K;
+  // Do a pre-search by projecting on the pyramid
+  if (K > N >> 1) {
+    j = 0;
+    do sum = f(sum + X[xo + j]);
+    while (++j < N);
+    // If X is too small, just replace it with a pulse at 0
+    // Prevents infinities and NaNs from causing too many pulses
+    // to be allocated. 64 is an approximation of infinity here.
+    if (!(sum > EPSILON && sum < 64)) {
+      X[xo] = 1;
+      j = 1;
+      do X[xo + j] = 0;
+      while (++j < N);
+      sum = 1;
+    }
+    // Using K+e with e < 1 guarantees we cannot get more than K pulses.
+    const rcp = f(f(K + f(0.8)) * f(1 / sum));
+    j = 0;
+    do {
+      iy[j] = Math.floor(f(rcp * X[xo + j]));
+      y[j] = iy[j];
+      yy = f(yy + f(y[j] * y[j]));
+      xy = f(xy + f(X[xo + j] * y[j]));
+      y[j] *= 2;
+      pulsesLeft -= iy[j];
+    } while (++j < N);
+  }
+  // This should never happen, but just in case it does (e.g. on silence)
+  // we fill the first bin with pulses.
+  if (pulsesLeft > N + 3) {
+    const tmp = pulsesLeft;
+    yy = f(yy + f(tmp * tmp));
+    yy = f(yy + f(tmp * y[0]));
+    iy[0] += pulsesLeft;
+    pulsesLeft = 0;
+  }
+  for (let i = 0; i < pulsesLeft; i++) {
+    let bestId = 0;
+    // The squared magnitude term gets added anyway, so we might as well
+    // add it outside the loop
+    yy = f(yy + 1);
+    // Calculations for position 0 are out of the loop
+    let Rxy = f(xy + X[xo]);
+    // We're multiplying y[j] by two so we don't have to do it here
+    let Ryy = f(yy + y[0]);
+    // Approximate score: we maximise Rxy/sqrt(Ryy)
+    Rxy = f(Rxy * Rxy);
+    let bestDen = Ryy;
+    let bestNum = Rxy;
+    j = 1;
+    do {
+      Rxy = f(xy + X[xo + j]);
+      Ryy = f(yy + y[j]);
+      Rxy = f(Rxy * Rxy);
+      // The idea is to check for num/den >= best_num/best_den, but that way
+      // we can do it without any division
+      if (f(bestDen * Rxy) > f(Ryy * bestNum)) {
+        bestDen = Ryy;
+        bestNum = Rxy;
+        bestId = j;
+      }
+    } while (++j < N);
+    // Updating the sums of the new pulse(s)
+    xy = f(xy + X[xo + bestId]);
+    yy = f(yy + y[bestId]);
+    // Only now that we've made the final choice, update y/iy
+    y[bestId] += 2;
+    iy[bestId]++;
+  }
+  // Put the original sign back
+  j = 0;
+  do iy[j] = (iy[j] ^ -signx[j]) + signx[j];
+  while (++j < N);
+  return yy;
+}
+
+/**
+ * @typedef {(X: Float32Array, xo: number, iy: Int32Array, K: number, N: number) => number} PvqSearch
+ */
+
+/** @type {PvqSearch} */
+let pvqSearch = opPvqSearchC;
+
+/**
+ * Replace the PVQ search (testing seam, not part of the public API): the
+ * test harness installs an emulation of the x86 SSE2 search of the reference
+ * build, whose approximate reciprocals are specific to the CPU, to compare
+ * the encoder's output byte for byte. null restores the portable search.
+ * @param {PvqSearch | null} fn
+ */
+export function setPvqSearchForTesting(fn) {
+  pvqSearch = fn ?? opPvqSearchC;
+}
+
+/**
+ * alg_quant: code X (N dimensions) with K pulses; with resynth, X is replaced
+ * by the quantised vector of norm `gain`. Returns the collapse mask.
+ * @param {Float32Array} X @param {number} xo
+ * @param {number} N
+ * @param {number} K
+ * @param {number} spread
+ * @param {number} B
+ * @param {EcEnc} enc
+ * @param {number} gain
+ * @param {number} resynth
+ * @param {Int32Array} iy scratch, N + 3 entries
+ */
+export function algQuant(X, xo, N, K, spread, B, enc, gain, resynth, iy) {
+  expRotation(X, xo, N, 1, B, K, spread);
+  const yy = pvqSearch(X, xo, iy, K, N);
+  const collapseMask = extractCollapseMask(iy, N, B);
+  encodePulses(iy, 0, N, K, enc);
+  if (resynth) {
+    normaliseResidual(iy, X, xo, N, yy, gain);
+    expRotation(X, xo, N, -1, B, K, spread);
+  }
+  return collapseMask;
+}
+
+const ITHETA_SCALE = f(65536 * 16384);
+
+/**
+ * stereo_itheta: the angle between the energies of X and Y (or of X+Y and
+ * X-Y when stereo), in Q30 of a quarter turn.
+ * @param {Float32Array} X @param {number} xo
+ * @param {Float32Array} Y @param {number} yo
+ * @param {number} stereo
+ * @param {number} N
+ */
+export function stereoItheta(X, xo, Y, yo, stereo, N) {
+  let Emid = 0;
+  let Eside = 0;
+  if (stereo) {
+    for (let i = 0; i < N; i++) {
+      const m = f(X[xo + i] + Y[yo + i]);
+      const s = f(X[xo + i] - Y[yo + i]);
+      Emid = f(Emid + f(m * m));
+      Eside = f(Eside + f(s * s));
+    }
+  } else {
+    Emid = celtInnerProd(X, xo, X, xo, N);
+    Eside = celtInnerProd(Y, yo, Y, yo, N);
+  }
+  const mid = f(Math.sqrt(Emid));
+  const side = f(Math.sqrt(Eside));
+  return Math.floor(f(0.5 + f(ITHETA_SCALE * celtAtan2pNorm(side, mid))));
 }

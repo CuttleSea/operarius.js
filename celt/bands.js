@@ -105,13 +105,13 @@ export class BandCtx {
 
 /**
  * deinterleave_hadamard
- * @param {BandCtx} ctx
+ * @param {{ tmp: Float32Array }} ctx scratch holder
  * @param {Float32Array} X @param {number} xo
  * @param {number} N0
  * @param {number} stride
  * @param {number} hadamard
  */
-function deinterleaveHadamard(ctx, X, xo, N0, stride, hadamard) {
+export function deinterleaveHadamard(ctx, X, xo, N0, stride, hadamard) {
   const N = N0 * stride;
   const tmp = ctx.tmp;
   if (hadamard) {
@@ -129,13 +129,13 @@ function deinterleaveHadamard(ctx, X, xo, N0, stride, hadamard) {
 
 /**
  * interleave_hadamard
- * @param {BandCtx} ctx
+ * @param {{ tmp: Float32Array }} ctx scratch holder
  * @param {Float32Array} X @param {number} xo
  * @param {number} N0
  * @param {number} stride
  * @param {number} hadamard
  */
-function interleaveHadamard(ctx, X, xo, N0, stride, hadamard) {
+export function interleaveHadamard(ctx, X, xo, N0, stride, hadamard) {
   const N = N0 * stride;
   const tmp = ctx.tmp;
   if (hadamard) {
@@ -179,7 +179,7 @@ export function haar1(X, xo, N0, stride) {
  * @param {number} pulseCap
  * @param {number} stereo
  */
-function computeQn(N, b, offset, pulseCap, stereo) {
+export function computeQn(N, b, offset, pulseCap, stereo) {
   let N2 = 2 * N - 1;
   if (stereo && N === 2) N2--;
   // The upper limit ensures that in a stereo split with itheta==16384, we'll
@@ -521,7 +521,7 @@ const STEREO_MERGE_FLOOR = f(6e-4);
  * @param {number} mid
  * @param {number} N
  */
-function stereoMerge(X, xo, Y, yo, mid, N) {
+export function stereoMerge(X, xo, Y, yo, mid, N) {
   // Compute the norm of X+Y and X-Y as |X|^2 + |Y|^2 +/- sum(xy)
   let xp = celtInnerProd(Y, yo, X, xo, N);
   const side = celtInnerProd(Y, yo, Y, yo, N);

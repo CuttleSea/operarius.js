@@ -3,10 +3,13 @@
 # the operarius.js test harness:
 #   * libopus (float build): opus_demo + opus_compare
 #   * the official RFC 6716 and RFC 8251 test vectors
+#   * freely licensed test audio for the encoder gate (CC BY 3.0 film
+#     soundtracks, see tools/reference.conf)
 #   * the comparison drivers (tools/drivers/*.c) linked against that libopus:
 #     drivers/ecdrv (range coder), drivers/pktdrv (packet layer),
 #     drivers/celttables (CELT tables), drivers/celtdrv (CELT decoder),
-#     drivers/silktables (SILK tables) and drivers/opusdrv (the whole decoder)
+#     drivers/silktables (SILK tables), drivers/opusdrv (the whole decoder)
+#     and drivers/encdrv (the encoder, CELT-only)
 #
 # Usage: tools/fetch-reference.sh [reference-dir]
 #   reference-dir defaults to $OPERARIUS_REF, else ./reference (git-ignored).
@@ -78,6 +81,10 @@ for set in rfc6716 rfc8251; do
   echo "ok           $set: $(grep -vc '^#' "$here/vectors-$set.sha1") files match the RFC's SHA-1 list"
 done
 
+# --- test audio (encoder gate) ----------------------------------------------
+fetch "$AUDIO_SINTEL_URL" "$ref/dl/sintel_trailer-audio.flac" "$AUDIO_SINTEL_SHA256"
+fetch "$AUDIO_TEARS_URL" "$ref/dl/tearsofsteel-stereo.flac" "$AUDIO_TEARS_SHA256"
+
 # --- build libopus (float) ------------------------------------------------
 srcdir=$ref/src/opus-$OPUS_VERSION
 if [ ! -x "$ref/build/opus_demo" ] || [ ! -x "$ref/build/opus_compare" ] \
@@ -99,12 +106,12 @@ echo "ok           libopus $OPUS_VERSION built: $ref/build/{opus_demo,opus_compa
 # Small programs of our own (tools/drivers/*.c) that run libopus's range coder,
 # packet layer, CELT decoder and whole decoder for tools/ec-reference.mjs,
 # tools/packet-reference.mjs, tools/gen-celt-tables.mjs, tools/celt-reference.mjs,
-# tools/gen-silk-tables.mjs and tools/opus-reference.mjs.
+# tools/gen-silk-tables.mjs, tools/opus-reference.mjs and tools/encoder-reference.mjs.
 mkdir -p "$ref/drivers"
 cc=${CC:-cc}
-for d in ecdrv pktdrv celttables celtdrv silktables opusdrv; do
+for d in ecdrv pktdrv celttables celtdrv silktables opusdrv encdrv; do
   "$cc" -O2 -DHAVE_CONFIG_H -I"$ref/build" -I"$srcdir/include" -I"$srcdir/celt" -I"$srcdir/silk" -I"$srcdir/src" -I"$srcdir" \
     -o "$ref/drivers/$d" "$here/drivers/$d.c" "$ref/build/.libs/libopus.a" -lm \
     || fail "building drivers/$d failed"
 done
-echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv,celttables,celtdrv,silktables,opusdrv}"
+echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv,celttables,celtdrv,silktables,opusdrv,encdrv}"

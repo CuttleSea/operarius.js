@@ -146,3 +146,32 @@ function cwrsi(n, k, i, y) {
 export function decodePulses(y, n, k, dec) {
   return cwrsi(n, k, dec.uint(pvqV(n, k)), y);
 }
+
+/**
+ * icwrs: the index of the pulse vector y (n > 1) among the PVQ codewords.
+ * @param {number} n
+ * @param {Int32Array} y @param {number} yo
+ */
+function icwrs(n, y, yo) {
+  let j = n - 1;
+  let i = y[yo + j] < 0 ? 1 : 0;
+  let k = Math.abs(y[yo + j]);
+  do {
+    j--;
+    i = (i + pvqU(n - j, k)) >>> 0;
+    k += Math.abs(y[yo + j]);
+    if (y[yo + j] < 0) i = (i + pvqU(n - j, k + 1)) >>> 0;
+  } while (j > 0);
+  return i;
+}
+
+/**
+ * encode_pulses: code the pulse vector y (n dimensions, k pulses).
+ * @param {Int32Array} y @param {number} yo
+ * @param {number} n
+ * @param {number} k
+ * @param {import('../core/entenc.js').EcEnc} enc
+ */
+export function encodePulses(y, yo, n, k, enc) {
+  enc.uint(icwrs(n, y, yo), pvqV(n, k));
+}

@@ -59,6 +59,12 @@ int main(void) {
     if (s == 0) f32("FFT_TWIDDLES", (const float *)st->twiddles, 2 * st->nfft);
     else if (st->twiddles != m->mdct.kfft[0]->twiddles) { fprintf(stderr, "unexpected twiddles\n"); return 1; }
   }
+  /* The FFT scale (1/nfft) of each MDCT size, used by the forward MDCT */
+  {
+    float scale[4];
+    for (int s = 0; s <= m->mdct.maxshift; s++) scale[s] = m->mdct.kfft[s]->scale;
+    f32("FFT_SCALE", scale, m->mdct.maxshift + 1);
+  }
   f32("E_MEANS", eMeans, 25);
   f32("PRED_COEF", pred_coef, 4);
   f32("BETA_COEF", beta_coef, 4);

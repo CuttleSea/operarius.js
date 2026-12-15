@@ -1,0 +1,66 @@
+{
+ "about": "sha256 over (u32 BE length, u32 BE final range, packet) of the shipped encoder (portable PVQ search) for tools/encoder-reference.mjs generate(signal, 0.5 s); every packet decoded by libopus 1.6.1 without error and bit-exactly by decoder.js when written",
+ "seconds": 0.5,
+ "encodes": [
+  {
+   "signal": "chord",
+   "channels": 2,
+   "frameSize": 960,
+   "bitrate": 64000,
+   "mode": "cvbr",
+   "packets": 25,
+   "bytes": 4185,
+   "sha256": "d45fd233211ca99c3d3ae41ed8d72c5d11168e008a28cef285c14b247a442014"
+  },
+  {
+   "signal": "transients",
+   "channels": 2,
+   "frameSize": 480,
+   "bitrate": 128000,
+   "mode": "vbr",
+   "packets": 50,
+   "bytes": 8350,
+   "sha256": "cc2b6f76daf3844a6b151b17fe2b51e2de00eea41a7327a10769f0c817c77916"
+  },
+  {
+   "signal": "sweep",
+   "channels": 1,
+   "frameSize": 240,
+   "bitrate": 24000,
+   "mode": "cbr",
+   "packets": 100,
+   "bytes": 1500,
+   "sha256": "af41e78adbef938f5c74b448704db4b9915be80f11ebef06279bcfd5825ca043"
+  },
+  {
+   "signal": "noise",
+   "channels": 1,
+   "frameSize": 120,
+   "bitrate": 510000,
+   "mode": "cvbr",
+   "packets": 200,
+   "bytes": 32000,
+   "sha256": "779a1cecad10aca71cbad81bfe066b046bf916c5283ae951fbd30b799a6e90e0"
+  },
+  {
+   "signal": "pan",
+   "channels": 2,
+   "frameSize": 960,
+   "bitrate": 6000,
+   "mode": "cbr",
+   "packets": 25,
+   "bytes": 375,
+   "sha256": "79f17766b32cf5de88483552770bd9719f63b1b89cc220b896caafbf6c50ed62"
+  },
+  {
+   "signal": "tone",
+   "channels": 2,
+   "frameSize": 120,
+   "bitrate": "auto",
+   "mode": "vbr",
+   "packets": 200,
+   "bytes": 9731,
+   "sha256": "a393f0af1a1b768278db07486e632a17654761b6db85bede64f7466f1a9ffc38"
+  }
+ ]
+}

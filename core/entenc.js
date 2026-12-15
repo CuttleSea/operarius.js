@@ -313,6 +313,27 @@ export class EcEnc {
     }
   }
 
+  /**
+   * Take another encoder's state, as the C struct assignment `*this = *o`
+   * does (the encoder's analysis saves and restores its state this way): the
+   * buffer is shared, not copied.
+   * @param {EcEnc} o
+   */
+  copyFrom(o) {
+    this.buf = o.buf;
+    this.storage = o.storage;
+    this.endOffs = o.endOffs;
+    this.endWindow = o.endWindow;
+    this.nendBits = o.nendBits;
+    this.nbitsTotal = o.nbitsTotal;
+    this.offs = o.offs;
+    this.rng = o.rng;
+    this.val = o.val;
+    this.ext = o.ext;
+    this.rem = o.rem;
+    this.error = o.error;
+  }
+
   /** ec_range_bytes: bytes of range coder data written so far. */
   rangeBytes() {
     return this.offs;

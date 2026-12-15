@@ -41,6 +41,7 @@ import { ALLOC_VECTORS, CACHE_BITS, CACHE_INDEX, EBANDS, LOGN, MODE } from './ta
 import { celtUdiv } from './mathops.js';
 
 /** @typedef {import('../core/entdec.js').EcDec} EcDec */
+/** @typedef {import('../core/entenc.js').EcEnc} EcEnc */
 
 export const MAX_FINE_BITS = 8;
 const FINE_OFFSET = 21;
@@ -112,7 +113,7 @@ export class Allocation {
 }
 
 /**
- * interp_bits2pulses (decoder side).
+ * interp_bits2pulses (decoder side, and the encoder's with encode = 1).
  * @param {number} start
  * @param {number} end
  * @param {number} skipStart
@@ -126,10 +127,14 @@ export class Allocation {
  * @param {Int32Array} finePriority
  * @param {number} C
  * @param {number} LM
- * @param {EcDec} ec
+ * @param {EcDec | EcEnc} ec
  * @param {Allocation} a
+ * @param {number} encode 1: encoder (writes the skip, intensity and dual
+ *   stereo decisions; a.intensity and a.dualStereo hold the requested values)
+ * @param {number} prev the previous frame's coded band count (encoder)
+ * @param {number} signalBandwidth the last band with signal (encoder)
  */
-function interpBits2pulses(start, end, skipStart, cap, total, skipRsv, intensityRsv, dualStereoRsv, bits, ebits, finePriority, C, LM, ec, a) {
+function interpBits2pulses(start, end, skipStart, cap, total, skipRsv, intensityRsv, dualStereoRsv, bits, ebits, finePriority, C, LM, ec, a, encode, prev, signalBandwidth) {
   const { bits1, bits2, thresh } = a;
   const allocFloor = C << BITRES;
   const stereo = C > 1 ? 1 : 0;
@@ -193,7 +198,22 @@ function interpBits2pulses(start, end, skipStart, cap, total, skipRsv, intensity
     // Otherwise it is force-skipped.
     // This ensures that we have enough bits to code the skip flag.
     if (bandBits >= Math.max(thresh[j], allocFloor + (1 << BITRES))) {
-      if (ec.bitLogp(1)) break;
+      if (encode) {
+        // This if() block is the only part of the allocation function that
+        // is not a mandatory part of the bitstream: any bands we choose to
+        // skip here must be explicitly signaled.
+        // We choose a threshold with some hysteresis to keep bands from
+        // fluctuating in and out, but we try not to fold below a certain point.
+        const depthThreshold = codedBands > 17 ? (j < prev ? 7 : 9) : 0;
+        const enc = /** @type {EcEnc} */ (/** @type {unknown} */ (ec));
+        if (codedBands <= start + 2 || (bandBits > ((depthThreshold * bandWidth) << LM << BITRES) >> 4 && j <= signalBandwidth)) {
+          enc.bitLogp(1, 1);
+          break;
+        }
+        enc.bitLogp(0, 1);
+      } else if (/** @type {EcDec} */ (ec).bitLogp(1)) {
+        break;
+      }
       // We used a bit to skip this band.
       psum += 1 << BITRES;
       bandBits -= 1 << BITRES;
@@ -212,14 +232,26 @@ function interpBits2pulses(start, end, skipStart, cap, total, skipRsv, intensity
     }
   }
   // Code the intensity and dual stereo parameters.
-  if (intensityRsv > 0) a.intensity = start + ec.uint(codedBands + 1 - start);
-  else a.intensity = 0;
+  if (intensityRsv > 0) {
+    if (encode) {
+      a.intensity = Math.min(a.intensity, codedBands);
+      /** @type {EcEnc} */ (/** @type {unknown} */ (ec)).uint(a.intensity - start, codedBands + 1 - start);
+    } else {
+      a.intensity = start + /** @type {EcDec} */ (ec).uint(codedBands + 1 - start);
+    }
+  } else {
+    a.intensity = 0;
+  }
   if (a.intensity <= start) {
     total += dualStereoRsv;
     dualStereoRsv = 0;
   }
-  if (dualStereoRsv > 0) a.dualStereo = ec.bitLogp(1);
-  else a.dualStereo = 0;
+  if (dualStereoRsv > 0) {
+    if (encode) /** @type {EcEnc} */ (/** @type {unknown} */ (ec)).bitLogp(a.dualStereo, 1);
+    else a.dualStereo = /** @type {EcDec} */ (ec).bitLogp(1);
+  } else {
+    a.dualStereo = 0;
+  }
   // Allocate the remaining bits
   let left = total - psum;
   const percoeff = celtUdiv(left, EBANDS[codedBands] - EBANDS[start]) | 0;
@@ -309,10 +341,13 @@ function interpBits2pulses(start, end, skipStart, cap, total, skipRsv, intensity
  * @param {Int32Array} finePriority
  * @param {number} C
  * @param {number} LM
- * @param {EcDec} ec
+ * @param {EcDec | EcEnc} ec
  * @param {Allocation} a
+ * @param {number} [encode] 1: encoder (see interpBits2pulses)
+ * @param {number} [prev]
+ * @param {number} [signalBandwidth]
  */
-export function computeAllocation(start, end, offsets, cap, allocTrim, total, pulses, ebits, finePriority, C, LM, ec, a) {
+export function computeAllocation(start, end, offsets, cap, allocTrim, total, pulses, ebits, finePriority, C, LM, ec, a, encode = 0, prev = 0, signalBandwidth = 0) {
   const len = NB_EBANDS;
   const { bits1, bits2, thresh, trimOffset } = a;
   total = Math.max(total, 0);
@@ -379,5 +414,5 @@ export function computeAllocation(start, end, offsets, cap, allocTrim, total, pu
     bits2[j] = bits2j;
   }
   return interpBits2pulses(start, end, skipStart, cap, total, skipRsv, intensityRsv, dualStereoRsv,
-    pulses, ebits, finePriority, C, LM, ec, a);
+    pulses, ebits, finePriority, C, LM, ec, a, encode, prev, signalBandwidth);
 }
