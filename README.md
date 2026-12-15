@@ -38,8 +38,10 @@ seeded random symbol scripts through both and compares the coder state after
 every symbol and the final bytes, encoding and decoding in both directions;
 `tools/packet-reference.mjs` compares parsing, the helpers and the
 repacketizer packet by packet on every reference stream and test vector and
-on random packets. Both need two small libopus drivers in
-`$OPERARIUS_REF/drivers/` (`ecdrv`, `pktdrv`); without them those tests skip
+on random packets. Both use two small drivers of our own
+(`tools/drivers/ecdrv.c`, `pktdrv.c`) that `tools/fetch-reference.sh` builds
+against the reference libopus into `$OPERARIUS_REF/drivers/`; without them
+those tests skip
 and the tests on the committed fixtures in `test/fixtures/` (libopus output
 for short scripts and synthetic packets, no audio; written by
 `tools/gen-fixtures.mjs`) still run.
@@ -51,7 +53,7 @@ committed. It lives in `reference/` (git-ignored), or wherever
 `OPERARIUS_REF` points.
 
 ```sh
-tools/fetch-reference.sh     # libopus + official test vectors: download, verify SHA-256, build
+tools/fetch-reference.sh     # libopus + official test vectors: download, verify SHA-256, build; comparison drivers
 tools/check-vectors.sh       # libopus opus_demo + opus_compare on the 12 official vectors
 node tools/gen-streams.mjs   # test streams for every mode, reference decodes, COVERAGE.md
 npm test                     # node --test
@@ -85,5 +87,5 @@ the terms of the GNU Lesser General Public License as published by the Free
 Software Foundation, either version 3 of the License, or (at your option) any
 later version (`LGPL-3.0-or-later`). See `COPYING.LESSER` and `COPYING`.
 
-Files ported from libopus will keep libopus's copyright notice and its
-BSD-3-Clause licence text.
+Files ported from libopus keep libopus's copyright notice and its
+BSD-3-Clause licence text (SPDX `LGPL-3.0-or-later AND BSD-3-Clause`).

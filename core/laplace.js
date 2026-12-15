@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND BSD-3-Clause
 //
 // Laplace coding of CELT energy deltas.
 // Ported from libopus 1.6.1 (celt/laplace.c).

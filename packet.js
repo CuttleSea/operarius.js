@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND BSD-3-Clause
 //
 // Opus packet layer: TOC, framing, parsing, repacketizer, packet extensions.
 // Ported from libopus 1.6.1 (src/opus.c, src/opus_decoder.c, src/repacketizer.c, src/extensions.c).

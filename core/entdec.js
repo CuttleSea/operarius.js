@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND BSD-3-Clause
 //
 // Range decoder (ec_dec).
 // Ported from libopus 1.6.1 (celt/entdec.c).

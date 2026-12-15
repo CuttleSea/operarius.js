@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LGPL-3.0-or-later
+// SPDX-License-Identifier: LGPL-3.0-or-later AND BSD-3-Clause
 //
 // Range coder: shared definitions, ec_tell() and ec_tell_frac().
 // Ported from libopus 1.6.1 (celt/entcode.c, celt/entcode.h, celt/mfrngcod.h).

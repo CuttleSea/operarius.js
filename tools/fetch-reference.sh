@@ -3,6 +3,8 @@
 # the operarius.js test harness:
 #   * libopus (float build): opus_demo + opus_compare
 #   * the official RFC 6716 and RFC 8251 test vectors
+#   * the Stage 1 comparison drivers (tools/drivers/*.c) linked against that
+#     libopus: drivers/ecdrv (range coder) and drivers/pktdrv (packet layer)
 #
 # Usage: tools/fetch-reference.sh [reference-dir]
 #   reference-dir defaults to $OPERARIUS_REF, else ./reference (git-ignored).
@@ -90,3 +92,15 @@ fi
 [ -x "$ref/build/opus_demo" ] || fail "opus_demo was not built"
 [ -x "$ref/build/opus_compare" ] || fail "opus_compare was not built"
 echo "ok           libopus $OPUS_VERSION built: $ref/build/{opus_demo,opus_compare}"
+
+# --- comparison drivers -----------------------------------------------------
+# Small programs of our own (tools/drivers/*.c) that run libopus's range coder
+# and packet layer for tools/ec-reference.mjs and tools/packet-reference.mjs.
+mkdir -p "$ref/drivers"
+cc=${CC:-cc}
+for d in ecdrv pktdrv; do
+  "$cc" -O2 -DHAVE_CONFIG_H -I"$ref/build" -I"$srcdir/include" -I"$srcdir/celt" -I"$srcdir/src" -I"$srcdir" \
+    -o "$ref/drivers/$d" "$here/drivers/$d.c" "$ref/build/.libs/libopus.a" -lm \
+    || fail "building drivers/$d failed"
+done
+echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv}"
