@@ -109,6 +109,8 @@ export class OpusDecoder {
     this.prevRedundancy = 0;
     this.lastPacketDuration = 0;
     this.rangeFinal = 0;
+    /** Bytes taken by the last packet decoded by decodeNative() (its packet_offset). */
+    this.packetOffset = 0;
     // Scratch (opus_decode_frame's stack buffers)
     const F5 = fs / 200;
     this.pcmTransition = new Float32Array(F5 * channels);
@@ -398,15 +400,18 @@ export class OpusDecoder {
   }
 
   /**
-   * opus_decode_native without self-delimited framing, DRED or soft clip.
+   * opus_decode_native without DRED or soft clip. With selfDelimited (the
+   * framing of RFC 6716 appendix B, as multistream packets use it for every
+   * stream but the last), packetOffset is set to the bytes the packet took.
    * @param {Uint8Array | null} data
    * @param {number} len
    * @param {Float32Array} pcm
    * @param {number} frameSize
    * @param {number} decodeFec
+   * @param {boolean} [selfDelimited]
    * @returns {number}
    */
-  decodeNative(data, len, pcm, frameSize, decodeFec) {
+  decodeNative(data, len, pcm, frameSize, decodeFec, selfDelimited = false) {
     if (decodeFec < 0 || decodeFec > 1) return OPUS_BAD_ARG;
     // For FEC/PLC, frame_size has to be to have a multiple of 2.5 ms
     if ((decodeFec || len === 0 || data === null) && frameSize % (this.fs / 400) !== 0) return OPUS_BAD_ARG;
@@ -427,8 +432,9 @@ export class OpusDecoder {
     const packetFrameSize = getSamplesPerFrame(data, this.fs);
     const packetStreamChannels = getNbChannels(data);
     const p = this.parsed;
-    const count = parseImpl(data, len, false, p);
+    const count = parseImpl(data, len, selfDelimited, p);
     if (count < 0) return count;
+    this.packetOffset = p.packetOffset;
     if (decodeFec) {
       // If no FEC can be present, run the PLC (recursive call)
       if (frameSize < packetFrameSize || packetMode === MODE_CELT_ONLY || this.mode === MODE_CELT_ONLY) {

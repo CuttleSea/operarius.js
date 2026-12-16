@@ -190,9 +190,10 @@ function lossDistortion(eBands, oldEBands, start, end, C) {
  * @param {number} LM
  * @param {number} intra
  * @param {number} maxDecay
+ * @param {number} lfe 1 for an LFE stream (bands above 1 never go up)
  * @returns {number} the badness (how much the coded values were clamped)
  */
-function quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, prob, error, enc, C, LM, intra, maxDecay) {
+function quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, prob, error, enc, C, LM, intra, maxDecay, lfe) {
   let badness = 0;
   PREV_E[0] = 0;
   PREV_E[1] = 0;
@@ -231,6 +232,7 @@ function quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, prob
         if (bitsLeft < 24) qi = Math.min(1, qi);
         if (bitsLeft < 16) qi = Math.max(-1, qi);
       }
+      if (lfe && i >= 2) qi = Math.min(qi, 0);
       if (budget - tell >= 15) {
         const pi = 2 * Math.min(i, 20);
         qi = laplaceEncode(enc, qi, E_PROB_MODEL[prob + pi] << 7, E_PROB_MODEL[prob + pi + 1] << 6);
@@ -250,7 +252,7 @@ function quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, prob
       PREV_E[c] = f(f(PREV_E[c] + q) - f(beta * q));
     } while (++c < C);
   }
-  return badness;
+  return lfe ? 0 : badness;
 }
 
 /** Scratch of quantCoarseEnergy. */
@@ -283,9 +285,10 @@ export class CoarseScratch {
  * @param {number} twoPass
  * @param {number} lossRate
  * @param {CoarseScratch} s
+ * @param {number} [lfe] 1 for an LFE stream
  */
 export function quantCoarseEnergy(start, end, effEnd, eBands, oldEBands, budget, error, enc, C, LM,
-  nbAvailableBytes, forceIntra, delayedIntra, twoPass, lossRate, s) {
+  nbAvailableBytes, forceIntra, delayedIntra, twoPass, lossRate, s, lfe = 0) {
   let intra = forceIntra || (!twoPass && delayedIntra[0] > 2 * C * (end - start) && nbAvailableBytes > (end - start) * C) ? 1 : 0;
   const intraBias = Math.trunc(f(f(f(f(budget) * delayedIntra[0]) * lossRate) / (C * 512)));
   const newDistortion = lossDistortion(eBands, oldEBands, start, effEnd, C);
@@ -296,6 +299,7 @@ export function quantCoarseEnergy(start, end, effEnd, eBands, oldEBands, budget,
     const d = f(0.125 * nbAvailableBytes);
     maxDecay = maxDecay < d ? maxDecay : d;
   }
+  if (lfe) maxDecay = 3;
   const startState = s.startState;
   startState.copyFrom(enc);
   const oldIntra = s.oldIntra;
@@ -303,7 +307,7 @@ export function quantCoarseEnergy(start, end, effEnd, eBands, oldEBands, budget,
   oldIntra.set(oldEBands.subarray(0, C * NB_EBANDS));
   let badness1 = 0;
   if (twoPass || intra) {
-    badness1 = quantCoarseEnergyImpl(start, end, eBands, oldIntra, budget, tell, (LM * 2 + 1) * 42, errorIntra, enc, C, LM, 1, maxDecay);
+    badness1 = quantCoarseEnergyImpl(start, end, eBands, oldIntra, budget, tell, (LM * 2 + 1) * 42, errorIntra, enc, C, LM, 1, maxDecay, lfe);
   }
   if (!intra) {
     const tellIntra = enc.tellFrac();
@@ -315,7 +319,7 @@ export function quantCoarseEnergy(start, end, effEnd, eBands, oldEBands, budget,
     // Copy bits from intra bit-stream
     s.intraBits.set(buf.subarray(nstartBytes, nintraBytes));
     enc.copyFrom(startState);
-    const badness2 = quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, (LM * 2 + intra) * 42, error, enc, C, LM, 0, maxDecay);
+    const badness2 = quantCoarseEnergyImpl(start, end, eBands, oldEBands, budget, tell, (LM * 2 + intra) * 42, error, enc, C, LM, 0, maxDecay, lfe);
     if (twoPass && (badness1 < badness2 || (badness1 === badness2 && enc.tellFrac() + intraBias > tellIntra))) {
       enc.copyFrom(intraState);
       // Copy intra bits to bit-stream

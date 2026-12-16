@@ -40,7 +40,9 @@
 // reduction at low rates) and the rate control follow opus_encode_native();
 // the frame itself is the CELT encoder's. No tonality analysis is run (the
 // reference encoder is compared with its analysis off). SILK and hybrid
-// encoding, DTX, FEC and multistream are not part of this encoder.
+// encoding, DTX and FEC are not part of this encoder. multistream.js runs
+// one of these per stream, and sets the stream's bandwidth, its LFE flag and
+// the surround masking as libopus's multistream encoder does.
 //
 //   const enc = new OpusEncoder({ channels: 2, bitrate: 96000, frameMs: 20, vbr: 'constrained' });
 //   const packet = enc.encode([left, right]); // Float32Array of 960 samples each
@@ -49,12 +51,16 @@ import { EcEnc } from './core/entenc.js';
 import { CeltEncoder, CELT_BITRATE_MAX, bitrateToBits, bitsToBitrate } from './celt/celt_encoder.js';
 import { celtInnerProd } from './celt/pitch.js';
 import { WINDOW } from './celt/tables.js';
-import { OPUS_BANDWIDTH_FULLBAND, OPUS_BANDWIDTH_MEDIUMBAND, OPUS_BANDWIDTH_SUPERWIDEBAND } from './packet.js';
+import {
+  OPUS_BANDWIDTH_FULLBAND, OPUS_BANDWIDTH_MEDIUMBAND, OPUS_BANDWIDTH_NARROWBAND, OPUS_BANDWIDTH_SUPERWIDEBAND,
+  OPUS_BANDWIDTH_WIDEBAND,
+} from './packet.js';
 
 const f = Math.fround;
 const FS = 48000;
 const OPUS_AUTO = -1000;
 const OPUS_BITRATE_MAX = -1;
+const MODE_SILK_ONLY = 1000;
 const MODE_HYBRID = 1001;
 const MODE_CELT_ONLY = 1002;
 const MAX_PACKET = 1276;
@@ -182,6 +188,10 @@ export class OpusEncoder {
     this.useVbr = vbr !== false ? 1 : 0;
     this.vbrConstraint = vbr === 'constrained' ? 1 : 0;
     this.userBitrate = parseBitrate(opts.bitrate, channels);
+    /** OPUS_SET_BANDWIDTH (set by multistream.js; fullband otherwise). */
+    this.userBandwidth = OPUS_BANDWIDTH_FULLBAND;
+    /** OPUS_SET_LFE (set by multistream.js). */
+    this.lfe = 0;
     this.celt = new CeltEncoder(channels);
     this.celt.complexity = COMPLEXITY;
     this.ec = new EcEnc(new Uint8Array(0), 0);
@@ -197,6 +207,7 @@ export class OpusEncoder {
     this.hpMem.fill(0);
     this.streamChannels = this.channels;
     this.mode = MODE_HYBRID;
+    this.bandwidth = OPUS_BANDWIDTH_FULLBAND;
     this.prevMode = 0;
     this.hybridStereoWidthQ14 = 1 << 14;
     this.stereoWidthQ14 = 0;
@@ -247,15 +258,27 @@ export class OpusEncoder {
   }
 
   /**
-   * opus_encode_native for one CELT-only frame (out_data_bytes = 1276).
-   * @param {Float32Array} pcm interleaved
-   * @param {Uint8Array} data
+   * OPUS_SET_ENERGY_MASK: the surround masking for this stream (21 values per
+   * channel), or null (set by multistream.js).
+   * @param {Float32Array | null} mask
    */
-  encodeNative(pcm, data) {
+  setEnergyMask(mask) {
+    this.celt.energyMask = mask;
+  }
+
+  /**
+   * opus_encode_native for one CELT-only frame.
+   * @param {Float32Array} pcm interleaved (overwritten)
+   * @param {Uint8Array} data at least min(outDataBytes, 1276) bytes
+   * @param {number} [outDataBytes] the most bytes the packet may take (libopus's out_data_bytes)
+   */
+  encodeNative(pcm, data, outDataBytes = MAX_PACKET) {
     const frameSize = this.frameSize;
     const C = this.channels;
-    let maxDataBytes = MAX_PACKET;
+    // Just avoid insane packet sizes here, but the real bounds are applied later on.
+    let maxDataBytes = Math.min(MAX_PACKET * 6, outDataBytes);
     this.finalRange = 0;
+    this.celt.lfe = this.lfe;
     // user_bitrate_to_bitrate
     const maxBitrate = bitsToBitrate(maxDataBytes * 8, FS, frameSize);
     let user;
@@ -273,8 +296,12 @@ export class OpusEncoder {
     if (maxDataBytes < 3 || bitrateBps < 3 * frameRate * 8) {
       // If the space is too low to do something useful, emit 'PLC' frames.
       let tocmode = this.mode;
+      let bw = this.bandwidth === 0 ? OPUS_BANDWIDTH_NARROWBAND : this.bandwidth;
+      if (tocmode === 0) tocmode = MODE_SILK_ONLY;
       if (frameRate > 100) tocmode = MODE_CELT_ONLY;
-      const bw = OPUS_BANDWIDTH_FULLBAND;
+      if (tocmode === MODE_SILK_ONLY && bw > OPUS_BANDWIDTH_WIDEBAND) bw = OPUS_BANDWIDTH_WIDEBAND;
+      else if (tocmode === MODE_CELT_ONLY && bw === OPUS_BANDWIDTH_MEDIUMBAND) bw = OPUS_BANDWIDTH_NARROWBAND;
+      else if (tocmode === MODE_HYBRID && bw <= OPUS_BANDWIDTH_SUPERWIDEBAND) bw = OPUS_BANDWIDTH_SUPERWIDEBAND;
       data[0] = genToc(tocmode, frameRate, bw, this.streamChannels);
       let ret = 1;
       maxDataBytes = Math.max(maxDataBytes, ret);
@@ -288,6 +315,11 @@ export class OpusEncoder {
     this.streamChannels = C;
     this.mode = MODE_CELT_ONLY;
     const equivRate = computeEquivRate(bitrateBps, this.streamChannels, frameRate, this.useVbr, MODE_CELT_ONLY, COMPLEXITY);
+    let bandwidth = this.userBandwidth;
+    // CELT mode doesn't support mediumband, use wideband instead
+    if (bandwidth === OPUS_BANDWIDTH_MEDIUMBAND) bandwidth = OPUS_BANDWIDTH_WIDEBAND;
+    if (this.lfe) bandwidth = OPUS_BANDWIDTH_NARROWBAND;
+    this.bandwidth = bandwidth;
     return this.encodeFrame(pcm, data, maxDataBytes, bitrateBps, equivRate);
   }
 
@@ -306,7 +338,9 @@ export class OpusEncoder {
     const frameRate = Math.trunc(FS / frameSize);
     const enc = this.ec;
     const payload = data.subarray(1);
-    enc.init(payload, origMaxDataBytes - 1);
+    // libopus initialises with orig_max_data_bytes - 1 and shrinks to nbComprBytes
+    // before anything is written: the same coder state.
+    enc.init(payload, maxDataBytes - 1);
     dcReject(pcm, 3, pcm, this.hpMem, frameSize, C);
     {
       const sum = celtInnerProd(pcm, 0, pcm, 0, frameSize * C);
@@ -320,7 +354,7 @@ export class OpusEncoder {
     if (equivRate > 32000) this.stereoWidthQ14 = 16384;
     else if (equivRate < 16000) this.stereoWidthQ14 = 0;
     else this.stereoWidthQ14 = 16384 - Math.trunc((2048 * (32000 - equivRate)) / (equivRate - 14000));
-    if (C === 2) {
+    if (this.celt.energyMask === null && C === 2) {
       // Apply stereo width reduction (at low bitrates)
       if (this.hybridStereoWidthQ14 < 1 << 14 || this.stereoWidthQ14 < 1 << 14) {
         const g1 = f(this.hybridStereoWidthQ14 * f(1 / 16384));
@@ -330,7 +364,8 @@ export class OpusEncoder {
       }
     }
     const celt = this.celt;
-    celt.end = 21;
+    const bw = this.bandwidth;
+    celt.end = bw === OPUS_BANDWIDTH_NARROWBAND ? 13 : bw <= OPUS_BANDWIDTH_WIDEBAND ? 17 : bw === OPUS_BANDWIDTH_SUPERWIDEBAND ? 19 : 21;
     celt.streamChannels = this.streamChannels;
     celt.bitrate = CELT_BITRATE_MAX;
     celt.disablePf = 0;
@@ -352,7 +387,7 @@ export class OpusEncoder {
     }
     this.finalRange = celt.rng >>> 0;
     // Signalling the mode in the first byte
-    data[0] = genToc(MODE_CELT_ONLY, frameRate, OPUS_BANDWIDTH_FULLBAND, this.streamChannels);
+    data[0] = genToc(MODE_CELT_ONLY, frameRate, bw, this.streamChannels);
     this.prevMode = MODE_CELT_ONLY;
     if (enc.tell() > (maxDataBytes - 1) * 8) {
       data[1] = 0;

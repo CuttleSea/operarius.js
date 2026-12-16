@@ -19,9 +19,64 @@ target runtime.
 
 ## Status
 
-**Stage 4 of 7** — the CELT-only encoder (on top of the Stage 3 decoder:
-SILK, hybrid and CELT, the Stage 2 CELT decoder, and the Stage 1 range coder
-and packet layer).
+**Stage 5 of 7** — Ogg Opus files and multistream (on top of the Stage 4
+CELT-only encoder, the Stage 3 decoder: SILK, hybrid and CELT, the Stage 2
+CELT decoder, and the Stage 1 range coder and packet layer).
+
+- `ogg.js`: Ogg Opus files (`.opus`, RFC 7845), channel mapping families
+  0, 1 and 255.
+
+  ```js
+  import { OggOpus } from './ogg.js';
+  const { channels, sampleRate, tags } = OggOpus.decode(bytes); // Float32Array per channel, 48000, { vendor, comments }
+  const file = OggOpus.encode(channels, { bitrate: 128000, tags: { comments: ['TITLE=…'] } });
+
+  const reader = new OggOpus.Reader();
+  for (const block of reader.push(chunk)) play(block); // any chunk sizes; blocks of Float32Array per channel
+  reader.end();                                         // throws if the file was cut short
+
+  const writer = new OggOpus.Writer({ channels: 6, bitrate: 256000 });
+  out.push(writer.write(channels)); // any length; returns the bytes of the finished pages
+  out.push(writer.end());
+  ```
+
+  The reader follows opusfile's rules for one link: the pre-skip is
+  dropped, the output gain (Q7.8 dB) applied, the start offset taken from
+  the first page with a finished packet, the end trimmed to the last
+  page's granule position. Output is always 48 kHz float (`head` and
+  `tags` give the headers). Only the first Opus logical stream is decoded:
+  in a multiplexed file the other streams' pages are skipped, and in a
+  chained file everything after the first link's last page is ignored.
+  It is stricter than opusfile on damage: a bad CRC, a missing,
+  repeated or out-of-order page, broken lacing, an oversized packet
+  (61440 bytes per stream, the RFC 7845 limit), bad or inconsistent
+  headers, granule positions going backwards, a packet that does not
+  decode or a file without its last page stop it with an `OggOpusError`
+  (opusfile skips damaged pages). At most one page is buffered.
+  The writer takes 48 kHz float (`sampleRate` 48000; there is no
+  resampler), encodes CELT-only with the multistream encoder (family 0
+  for 1 or 2 channels and 1 for 3 to 8 by default, or `family: 255`),
+  writes the headers on their own pages, pages of at most one second with
+  a granule position on each, a pre-skip of 120 samples (the encoder's
+  delay) and a last page whose granule position trims the padding.
+  Options: `bitrate` (total, or `'auto'`, `'max'`), `frameMs`, `vbr`,
+  `tags` (`vendor`, `comments`), `serial`. opusfile refuses to play
+  family 255 files (by design: "general purpose players should not
+  attempt" it); this reader plays them.
+- `multistream.js`: `OpusMultistreamDecoder({ channels, streams, coupled,
+  mapping })` decodes any multistream layout (up to 255 channels, silent
+  channels mapped to 255) as `opus_multistream_decode_float()` does;
+  `OpusMultistreamEncoder({ channels, family, bitrate, frameMs, vbr })`
+  (or an explicit `streams`, `coupled`, `mapping`) encodes 1 to 8
+  channels, CELT-only: for family 1 with 3 or more channels it is
+  libopus's surround encoder (`opus_multistream_surround_encoder_create`:
+  the Vorbis stream layouts, the LFE stream, the surround masking analysis
+  and the bitrate split), and the CELT encoder gained the LFE and surround
+  masking paths it uses (the surround encoder sets each stream's bandwidth
+  from the bitrate, as libopus does). Outside the surround encoder every
+  stream is fullband and coupled streams stay stereo, where libopus would
+  pick the bandwidth and the stereo mode per stream itself; the gate's
+  libopus driver forces the same settings.
 
 - `encoder.js`: `OpusEncoder({ channels, bitrate, frameMs, vbr })` —
   `encode(channels)` takes one `Float32Array` of 48 kHz samples per channel
@@ -87,7 +142,30 @@ and packet layer).
   §4.1, §5.1), Laplace coding, the TOC, framing codes 0–3 with padding,
   parsing with libopus's exact errors, and the repacketizer.
 
-Checked against libopus: `tools/encoder-reference.mjs` (the Gate 4 harness)
+Checked against libopus and opusfile: `tools/ogg-reference.mjs` (the Gate 5
+harness) reads files written by opus-tools' `opusenc` (mono, stereo, 3, 4,
+5.1 and 7.1 channels, every frame size, CBR, VBR and constrained VBR, 6 to
+256 kbit/s, odd lengths down to one sample, comments, resampled input,
+container delays, with an output gain and with moved granule positions):
+the JS reader's sample count must equal opusfile's `op_pcm_total` and its
+samples opusfile's, bit for bit. Files written by the JS writer (1 to 8
+channels, families 0, 1 and 255, every frame size and mode, lengths from 0
+samples, comments spanning pages) must open in opusfile with
+`op_pcm_total` equal to the input length and decode exactly as the JS
+reader decodes them; the harness checks every page CRC, the page
+sequence, BOS/EOS, the pre-skip and the final granule position with its
+own page walker. On 5.1 and 7.1 the multistream decoder must match
+libopus's channel by channel (with lost packets concealed), libopus must
+decode every JS surround packet, and with the reference build's PVQ
+search the multistream encoder's packets must be byte-identical to
+libopus's surround encoder (families 0, 1 and 255, 1 to 8 channels).
+Hostile files (bit flips, truncation, dropped, repeated and swapped pages,
+splices, broken lacing, absurd header fields, granule positions going
+backwards, huge comment lengths, chained and multiplexed files), fed whole
+and in random chunks, must only raise `OggOpusError`, in bounded time and
+memory. `tools/ogg-mutations.mjs` checks that deliberate breaks in the
+reader, the writer and the multistream code each fail it.
+`tools/encoder-reference.mjs` (the Gate 4 harness)
 encodes generated signals and excerpts of freely licensed recordings in every
 frame size, mono and stereo, CBR, VBR and constrained VBR, from 6 to
 510 kbit/s and at the clamped and automatic bitrates, and hostile input (NaN,
@@ -141,12 +219,17 @@ node tools/opus-reference.mjs  # Gate 3: the whole decoder against libopus (SILK
 node tools/opus-mutations.mjs  # deliberate breaks must fail the Gate 3 harness
 node tools/encoder-reference.mjs  # Gate 4: the encoder against libopus (decode, byte identity, hostile input, quality)
 node tools/encoder-mutations.mjs  # deliberate breaks must fail the Gate 4 harness
+node tools/ogg-reference.mjs  # Gate 5: Ogg Opus and multistream against opusfile, opusenc and libopus
+node tools/ogg-mutations.mjs  # deliberate breaks must fail the Gate 5 harness
 npm test                     # node --test
 ```
 
-- `tools/reference.conf` pins the libopus release and the test-vector
-  archives by SHA-256; the libopus tarball is also checked against xiph's
-  published `SHA256SUMS.txt`. Building needs a C compiler and make.
+- `tools/reference.conf` pins the libopus release, the test-vector
+  archives and the Ogg reference (libogg, opusfile, libopusenc, opus-tools:
+  official xiph release tarballs) by SHA-256; the xiph tarballs are also
+  checked against xiph's published checksum lists. Building needs a C
+  compiler and make; the Ogg reference is built against the reference
+  libopus into `deps/`.
 - `tools/fetch-reference.sh` also checks every test vector against the SHA-1
   list published in its RFC (`tools/vectors-rfc6716.sha1`,
   `tools/vectors-rfc8251.sha1`).
@@ -167,8 +250,10 @@ npm test                     # node --test
   from the Blender Foundation (Sintel trailer, Tears of Steel; Creative
   Commons Attribution 3.0), as mirrored at `media.xiph.org`, pinned by
   SHA-256 in `tools/reference.conf`; the harness reads short excerpts with
-  its own small FLAC reader (`tools/flac.mjs`, MD5-checked). No audio is
-  committed.
+  its own small FLAC reader (`tools/flac.mjs`, MD5-checked). The Ogg gate
+  uses the same excerpts and generated signals. No audio is committed;
+  `test/fixtures/ogg.json` holds only SHA-256 hashes of files the writer
+  makes from generated signals.
 - Tests that need the reference skip when it is absent.
 
 ## Licence

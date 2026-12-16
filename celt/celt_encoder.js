@@ -38,10 +38,11 @@
 // encoder drives it in CELT-only mode. The float build of libopus is followed
 // operation by operation (C float expressions are rounded where C rounds them,
 // double-precision literals are kept double), so that given the same input
-// the bitstream is the reference encoder's. Not ported: the surround masking
-// and LFE paths (multistream only), the tonality analysis inputs (the
-// reference is run with the analysis off), hybrid-mode details, and
-// upsampling (the input is always 48 kHz).
+// the bitstream is the reference encoder's. The surround masking (energyMask)
+// and LFE paths serve the multistream surround encoder (multistream.js). Not
+// ported: the tonality analysis inputs (the reference is run with the
+// analysis off), hybrid-mode details, and upsampling (the input is always
+// 48 kHz).
 //
 // All buffers are allocated once, in the constructor; encoding a frame
 // allocates nothing.
@@ -189,6 +190,11 @@ export class CeltEncoder {
     this.lossRate = 0;
     this.lsbDepth = 24;
     this.disableInv = 0;
+    /** OPUS_SET_LFE: 1 for the LFE stream of a surround encoder. */
+    this.lfe = 0;
+    /** OPUS_SET_ENERGY_MASK: the surround masking (21 values per channel), or null. */
+    this.energyMask = /** @type {Float32Array | null} */ (null);
+    this.surroundDynalloc = new Float32Array(NB_EBANDS);
 
     // State cleared on a reset.
     this.rng = 0;
@@ -795,7 +801,7 @@ export class CeltEncoder {
     // Make sure that dynamic allocation can't make us bust the budget.
     // We enable the feature starting at 24 kb/s for 20-ms frames
     // and 96 kb/s for 2.5 ms frames.
-    if (effectiveBytes >= 30 + 5 * LM) {
+    if (effectiveBytes >= 30 + 5 * LM && !this.lfe) {
       let last = 0;
       c = 0;
       do {
@@ -859,8 +865,8 @@ export class CeltEncoder {
           follower[i] = 0 > a ? 0 : a;
         }
       }
-      // follower = max(follower, surround_dynalloc = 0)
-      for (let i = start; i < end; i++) follower[i] = follower[i] > 0 ? follower[i] : 0;
+      const surroundDynalloc = this.surroundDynalloc;
+      for (let i = start; i < end; i++) follower[i] = follower[i] > surroundDynalloc[i] ? follower[i] : surroundDynalloc[i];
       for (let i = start; i < end; i++) {
         const v = follower[i] < 4 ? follower[i] : 4;
         importance[i] = Math.floor(f(0.5 + f(13 * celtExp2(v))));
@@ -922,7 +928,7 @@ export class CeltEncoder {
   /**
    * alloc_trim_analysis
    */
-  allocTrimAnalysis(end, LM, C, N0, tfEstimate, intensity, equivRate) {
+  allocTrimAnalysis(end, LM, C, N0, tfEstimate, intensity, equivRate, surroundTrim) {
     const X = this.X;
     const bandLogE = this.bandLogE;
     let diff = 0;
@@ -973,6 +979,7 @@ export class CeltEncoder {
     diff = f(diff / (C * (end - 1)));
     const t2 = f(f(diff + 1) / 6);
     trim = f(trim - (-2 > (2 < t2 ? 2 : t2) ? -2 : (2 < t2 ? 2 : t2)));
+    trim = f(trim - surroundTrim);
     trim = f(trim - f(2 * tfEstimate));
     let trimIndex = Math.floor(f(0.5 + trim));
     trimIndex = Math.max(0, Math.min(10, trimIndex));
@@ -1008,7 +1015,9 @@ export class CeltEncoder {
   /**
    * compute_vbr
    */
-  computeVbr(baseTarget, LM, bitrate, C, tfEstimate, maxDepth, temporalVbr) {
+  computeVbr(baseTarget, LM, bitrate, C, tfEstimate, maxDepth, temporalVbr, surroundMasking) {
+    const lfe = this.lfe;
+    const hasSurroundMask = this.energyMask !== null;
     const totBoost = this.totBoost;
     const codedBands = this.lastCodedBands ? this.lastCodedBands : NB_EBANDS;
     let codedBins = EBANDS[codedBands] << LM;
@@ -1030,6 +1039,10 @@ export class CeltEncoder {
     // Apply transient boost, compensating for average boost.
     const tfCalibration = f(0.044);
     target += Math.trunc(f(f(tfEstimate - tfCalibration) * target));
+    if (hasSurroundMask && !lfe) {
+      const surroundTarget = target + Math.trunc(f(surroundMasking * (codedBins << BITRES)));
+      target = Math.max(Math.trunc(target / 4), surroundTarget);
+    }
     {
       const bins = EBANDS[NB_EBANDS - 2] << LM;
       let floorDepth = Math.trunc(f(((C * bins) << BITRES) * maxDepth));
@@ -1038,8 +1051,8 @@ export class CeltEncoder {
     }
     // Make VBR less aggressive for constrained VBR because we can't keep a higher bitrate
     // for long. Needs tuning.
-    if (this.constrainedVbr) target = baseTarget + Math.trunc(f(f(0.67) * (target - baseTarget)));
-    if (tfEstimate < f(0.2)) {
+    if ((!hasSurroundMask || lfe) && this.constrainedVbr) target = baseTarget + Math.trunc(f(f(0.67) * (target - baseTarget)));
+    if (!hasSurroundMask && tfEstimate < f(0.2)) {
       const amount = f(f(0.0000031) * Math.max(0, Math.min(32000, 96000 - bitrate)));
       const tvbrFactor = f(temporalVbr * amount);
       target += Math.trunc(f(tvbrFactor * target));
@@ -1170,7 +1183,7 @@ export class CeltEncoder {
     let toneishness = toneishnessBox[0];
     isTransient = 0;
     shortBlocks = 0;
-    if (this.complexity >= 1) {
+    if (this.complexity >= 1 && !this.lfe) {
       // Reduces the likelihood of energy instability on fricatives at low bitrate
       // in hybrid mode.
       const allowWeakTransients = 0;
@@ -1185,7 +1198,7 @@ export class CeltEncoder {
     }
     // Find pitch period and gain
     {
-      const enabled = nbAvailableBytes > 12 * C && !hybrid && !silence && tell + 16 <= totalBits && !this.disablePf ? 1 : 0;
+      const enabled = ((this.lfe && nbAvailableBytes > 3) || nbAvailableBytes > 12 * C) && !hybrid && !silence && tell + 16 <= totalBits && !this.disablePf ? 1 : 0;
       prefilterTapset = this.spread.tapsetDecision;
       pfOn = this.runPrefilter(inp, CC, N, prefilterTapset, enabled, this.complexity, tfEstimate, nbAvailableBytes, toneFreq, toneishness);
       pitchIndex = this.pfPitch;
@@ -1230,9 +1243,84 @@ export class CeltEncoder {
     this.computeMdcts(shortBlocks, C, CC, LM);
     if (CC === 2 && C === 1) tfChan = 0;
     computeBandEnergies(freq, bandE, effEnd, C, LM);
+    if (this.lfe) {
+      for (let i = 2; i < end; i++) {
+        const lim = f(f(1e-4) * bandE[0]);
+        let e = bandE[i] < lim ? bandE[i] : lim;
+        e = e > EPSILON ? e : EPSILON;
+        bandE[i] = e;
+      }
+    }
     amp2Log2(effEnd, end, bandE, bandLogE, C);
-    // Temporal VBR
-    {
+    const surroundDynalloc = this.surroundDynalloc;
+    surroundDynalloc.fill(0);
+    let surroundMasking = 0;
+    let surroundTrim = 0;
+    // This computes how much masking takes place between surround channels
+    const energyMask = this.energyMask;
+    if (!hybrid && energyMask !== null && !this.lfe) {
+      const maskEnd = Math.max(2, this.lastCodedBands);
+      let maskAvg = 0;
+      let diff = 0;
+      let count = 0;
+      for (c = 0; c < C; c++) {
+        for (let i = 0; i < maskEnd; i++) {
+          let mask = energyMask[NB_EBANDS * c + i];
+          mask = mask < f(0.25) ? mask : f(0.25);
+          mask = mask > -2 ? mask : -2;
+          if (mask > 0) mask = f(0.5 * mask);
+          maskAvg = f(maskAvg + f(mask * (EBANDS[i + 1] - EBANDS[i])));
+          count += EBANDS[i + 1] - EBANDS[i];
+          diff = f(diff + f(mask * (1 + 2 * i - maskEnd)));
+        }
+      }
+      maskAvg = f(maskAvg / count);
+      maskAvg = f(maskAvg + f(0.2));
+      diff = f(f(diff * 6) / (C * (maskEnd - 1) * (maskEnd + 1) * maskEnd));
+      // Again, being conservative
+      diff = f(0.5 * diff);
+      diff = diff < f(0.031) ? diff : f(0.031);
+      diff = diff > f(-0.031) ? diff : f(-0.031);
+      // Find the band that's in the middle of the coded spectrum
+      let midband = 0;
+      while (EBANDS[midband + 1] < EBANDS[maskEnd] >> 1) midband++;
+      let countDynalloc = 0;
+      for (let i = 0; i < maskEnd; i++) {
+        const lin = f(maskAvg + f(diff * (i - midband)));
+        let unmask;
+        if (C === 2) unmask = energyMask[i] > energyMask[NB_EBANDS + i] ? energyMask[i] : energyMask[NB_EBANDS + i];
+        else unmask = energyMask[i];
+        unmask = unmask < 0 ? unmask : 0;
+        unmask = f(unmask - lin);
+        if (unmask > f(0.25)) {
+          surroundDynalloc[i] = f(unmask - f(0.25));
+          countDynalloc++;
+        }
+      }
+      if (countDynalloc >= 3) {
+        // If we need dynalloc in many bands, it's probably because our
+        // initial masking rate was too low.
+        maskAvg = f(maskAvg + f(0.25));
+        if (maskAvg > 0) {
+          // Something went really wrong in the original calculations,
+          // disabling masking.
+          maskAvg = 0;
+          diff = 0;
+          surroundDynalloc.fill(0, 0, maskEnd);
+        } else {
+          for (let i = 0; i < maskEnd; i++) {
+            const v = f(surroundDynalloc[i] - f(0.25));
+            surroundDynalloc[i] = v > 0 ? v : 0;
+          }
+        }
+      }
+      maskAvg = f(maskAvg + f(0.2));
+      // Convert to 1/64th units used for the trim
+      surroundTrim = f(64 * diff);
+      surroundMasking = maskAvg;
+    }
+    // Temporal VBR (but not for LFE)
+    if (!this.lfe) {
       let follow = f(-10);
       let frameAvg = 0;
       const offset = shortBlocks ? f(0.5 * LM) : 0;
@@ -1255,7 +1343,7 @@ export class CeltEncoder {
     if (!secondMdct) bandLogE2.set(bandLogE.subarray(0, C * NB_EBANDS));
     // Last chance to catch any transient we might have missed in the
     // time-domain analysis
-    if (LM > 0 && enc.tell() + 3 <= totalBits && !isTransient && this.complexity >= 5 && !hybrid) {
+    if (LM > 0 && enc.tell() + 3 <= totalBits && !isTransient && this.complexity >= 5 && !this.lfe && !hybrid) {
       if (patchTransientDecision(bandLogE, oldBandE, start, end, C)) {
         isTransient = 1;
         shortBlocks = M;
@@ -1273,7 +1361,7 @@ export class CeltEncoder {
     const X = this.X;
     // Band normalisation
     normaliseBands(freq, X, bandE, effEnd, C, M);
-    const enableTfAnalysis = effectiveBytes >= 15 * C && !hybrid && this.complexity >= 2 && toneishness < f(0.98);
+    const enableTfAnalysis = effectiveBytes >= 15 * C && !hybrid && this.complexity >= 2 && !this.lfe && toneishness < f(0.98);
     const maxDepth = this.dynallocAnalysis(start, end, C, isTransient, LM, effectiveBytes, toneFreq, toneishness);
     const offsets = this.offsets;
     const tfRes = this.tfRes;
@@ -1302,10 +1390,13 @@ export class CeltEncoder {
       }
     } while (++c < C);
     quantCoarseEnergy(start, end, effEnd, bandLogE, oldBandE, totalBits, error, enc, C, LM, nbAvailableBytes,
-      this.forceIntra, this.delayedIntra, this.complexity >= 4 ? 1 : 0, this.lossRate, this.coarse);
+      this.forceIntra, this.delayedIntra, this.complexity >= 4 ? 1 : 0, this.lossRate, this.coarse, this.lfe);
     tfEncode(start, end, isTransient, tfRes, LM, tfSelect, enc);
     if (enc.tell() + 4 <= totalBits) {
-      if (shortBlocks || this.complexity < 3 || nbAvailableBytes < 10 * C) {
+      if (this.lfe) {
+        this.spread.tapsetDecision = 0;
+        this.spreadDecision = SPREAD_NORMAL;
+      } else if (shortBlocks || this.complexity < 3 || nbAvailableBytes < 10 * C) {
         if (this.complexity === 0) this.spreadDecision = SPREAD_NONE;
         else this.spreadDecision = SPREAD_NORMAL;
       } else {
@@ -1316,6 +1407,8 @@ export class CeltEncoder {
     } else {
       this.spreadDecision = SPREAD_NORMAL;
     }
+    // For LFE, everything interesting is in the first band
+    if (this.lfe) offsets[0] = Math.min(8, Math.trunc(effectiveBytes / 3));
     const cap = this.cap;
     initCaps(cap, LM, C);
     let dynallocLogp = 6;
@@ -1351,7 +1444,12 @@ export class CeltEncoder {
     }
     let allocTrim = 5;
     if (tell + (6 << BITRES) <= totalBits - totalBoost) {
-      allocTrim = this.allocTrimAnalysis(end, LM, C, N, tfEstimate, this.intensity, equivRate);
+      if (start > 0 || this.lfe) {
+        this.stereoSaving = 0;
+        allocTrim = 5;
+      } else {
+        allocTrim = this.allocTrimAnalysis(end, LM, C, N, tfEstimate, this.intensity, equivRate, surroundTrim);
+      }
       enc.icdf(allocTrim, TRIM_ICDF, 7);
       tell = enc.tellFrac();
     }
@@ -1369,7 +1467,7 @@ export class CeltEncoder {
       nbCompressedBytes = Math.min(nbCompressedBytes, packetSizeCap >> (3 - LM));
       let baseTarget = vbrRate - ((40 * C + 20) << BITRES);
       if (this.constrainedVbr) baseTarget += this.vbrOffset >> lmDiff;
-      let target = this.computeVbr(baseTarget, LM, equivRate, C, tfEstimate, maxDepth, temporalVbr);
+      let target = this.computeVbr(baseTarget, LM, equivRate, C, tfEstimate, maxDepth, temporalVbr, surroundMasking);
       // The current offset is removed from the target and the space used
       // so far is added
       target = target + tell;
@@ -1419,7 +1517,7 @@ export class CeltEncoder {
     let bits = ((nbCompressedBytes * 8) << BITRES) - enc.tellFrac() - 1;
     const antiCollapseRsv = isTransient && LM >= 2 && bits >= (LM + 2) << BITRES ? 1 << BITRES : 0;
     bits -= antiCollapseRsv;
-    const signalBandwidth = end - 1;
+    const signalBandwidth = this.lfe ? 1 : end - 1;
     const a = this.alloc;
     a.intensity = this.intensity;
     a.dualStereo = dualStereo;
@@ -1496,7 +1594,7 @@ const TONEISH = new Float32Array(1);
  * @param {Float32Array} mem @param {number} mo
  * @param {number} clip
  */
-function preemphasis(pcm, po, inp, io, N, CC, coef0, mem, mo, clip) {
+export function preemphasis(pcm, po, inp, io, N, CC, coef0, mem, mo, clip) {
   let m = mem[mo];
   for (let i = 0; i < N; i++) {
     let x = f(32768 * pcm[po + CC * i]);

@@ -1,0 +1,10 @@
+{
+  "note": "SHA-256 of OggOpus.encode() output for generated signals (tools/ogg-reference.mjs FIXTURE_WRITES), each first decoded bit-exactly by opusfile 0.12 (family 255: by libopus 1.6.1 from the packets)",
+  "files": {
+    "mono-f0": "e293f4793be869a4b6e62ca72b5e3826c02cff24d287630491905fb6f07c862d",
+    "stereo-f0-cbr-10ms": "a2bcb247a054a6a3282652a1c24f41beb992e85edea00b10eab5f975b29031a3",
+    "5.1-f1": "b3d895b6d7f0926553b8a2e26ef36140bb16b58e410f9c35d7bf22b74f3e5914",
+    "7.1-f1-vbr-5ms": "45e4e324b3388a9414b2d5f640634e6ebf61e7da87f73adbda885934041bdfcc",
+    "3ch-f255": "22cbdb0f5ec303a2636bff53777036a7a64ecf3f9f345a49a1d0c72d352753d0"
+  }
+}
