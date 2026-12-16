@@ -7,14 +7,18 @@
 //   { type: 'stream', id, file, port }    the same, but the blocks go to an AudioWorklet's
 //                                         port in slices of at most SLICE samples, paced by
 //                                         the worklet's 'consumed' reports
-//   { type: 'rec-start', id, port, bitrate }  the capture worklet's port: blocks of mono
-//                                         Float32 come in, go to OggOpus.Writer (mode 'auto'),
-//                                         and go back to the worklet's pool
-//   { type: 'rec-stop', id }              finish the file; posts 'recorded' with its bytes
+//   { type: 'rec-start', id, port, bitrate, rate }  the capture worklet's port: blocks of mono
+//                                         Float32 at `rate` (the capture context's rate) come in,
+//                                         are resampled to 48 kHz (resampler.js; untouched at
+//                                         48 kHz), go to OggOpus.Writer (mode 'auto'), and the
+//                                         blocks go back to the worklet's pool
+//   { type: 'rec-stop', id }              finish the file; posts 'recorded' with its bytes,
+//                                         `samples` (at 48 kHz), `captured` (at `rate`) and `rate`
 //
 // Tags are passed on as plain strings: the page shows them as text only.
 
 import { OggOpus } from '../ogg.js';
+import { Resampler } from './resampler.js';
 
 /** Most samples per channel the demo decodes (10 minutes, as OggOpus.decode's default). */
 const MAX_SAMPLES = 28800000;
@@ -102,7 +106,7 @@ async function decodeFile(id, file, sink) {
   return { samples: reader.samples, hash: hash.hex, ms: performance.now() - t0 };
 }
 
-/** @type {Map<number, { port: MessagePort, writer: InstanceType<typeof OggOpus.Writer>, parts: Uint8Array[], samples: number }>} */
+/** @type {Map<number, { port: MessagePort, writer: InstanceType<typeof OggOpus.Writer>, rs: Resampler, parts: Uint8Array[], samples: number, captured: number }>} */
 const recordings = new Map();
 
 /** @param {MessageEvent} e */
@@ -146,7 +150,8 @@ async function onJob(e) {
       /** @type {MessagePort} */
       const port = job.port;
       const writer = new OggOpus.Writer({ channels: 1, mode: 'auto', bitrate: job.bitrate, tags: { comments: ['TITLE=operarius.js demo recording'] } });
-      const rec = { port, writer, parts: /** @type {Uint8Array[]} */ ([]), samples: 0 };
+      const rate = job.rate ?? 48000;
+      const rec = { port, writer, rs: new Resampler(rate), parts: /** @type {Uint8Array[]} */ ([]), samples: 0, captured: 0 };
       recordings.set(id, rec);
       port.onmessage = (m) => {
         const d = m.data;
@@ -154,10 +159,10 @@ async function onJob(e) {
         const block = d instanceof Float32Array ? d : d.last;
         const n = d instanceof Float32Array ? block.length : d.n;
         if (n > 0) {
-          const bytes = rec.writer.write([n === block.length ? block : block.subarray(0, n)]);
-          if (bytes.length > 0) rec.parts.push(bytes);
-          rec.samples += n;
+          rec.captured += n;
+          write(rec, rec.rs.push(n === block.length ? block : block.subarray(0, n)));
         }
+        if (!(d instanceof Float32Array)) write(rec, rec.rs.flush()); // the last block: the resampler's tail
         if (d instanceof Float32Array) port.postMessage(block, [block.buffer]); // back to the pool
         else finish(id, d.dropped);
       };
@@ -170,6 +175,18 @@ async function onJob(e) {
   } catch (err) {
     postMessage({ type: 'error', id, message: String(/** @type {Error} */ (err).message ?? err) });
   }
+}
+
+/**
+ * Encode samples at 48 kHz.
+ * @param {{ writer: InstanceType<typeof OggOpus.Writer>, parts: Uint8Array[], samples: number }} rec
+ * @param {Float32Array} pcm
+ */
+function write(rec, pcm) {
+  if (pcm.length === 0) return;
+  const bytes = rec.writer.write([pcm]);
+  if (bytes.length > 0) rec.parts.push(bytes);
+  rec.samples += pcm.length;
 }
 
 /**
@@ -191,7 +208,7 @@ function finish(id, dropped) {
       bytes.set(p, at);
       at += p.length;
     }
-    postMessage({ type: 'recorded', id, bytes, samples: rec.samples, dropped }, [bytes.buffer]);
+    postMessage({ type: 'recorded', id, bytes, samples: rec.samples, captured: rec.captured, rate: rec.rs.rate, dropped }, [bytes.buffer]);
   } catch (err) {
     postMessage({ type: 'error', id, message: String(/** @type {Error} */ (err).message ?? err) });
   }

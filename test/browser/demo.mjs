@@ -12,9 +12,14 @@
 //      page's worker bit-exactly as in Node, and play to the end; the tags
 //      appear as text, never as markup;
 //   2. the same files streamed through the AudioWorklet ring play every sample;
-//   3. a recording from the fake microphone (record -> encode -> decode) comes
-//      back with exactly the samples captured, nothing dropped; it plays, it
-//      streams, and it downloads with the same bytes;
+//   3. a recording from the fake microphone (record -> encode -> decode;
+//      Chromium's fake device says 44100 Hz, so it runs in a 44.1 kHz capture
+//      context and the worker resamples it) comes back with
+//      ceil(captured x 48000 / rate) samples, nothing dropped; it plays, it
+//      streams, and it downloads with the same bytes; then, with the track's
+//      rate stubbed (getSettings) to 48000, 44100 and 16000, the capture context
+//      runs at that rate and the round trip length is captured x 48000 / rate
+//      within one capture block (48000: exactly the samples captured);
 //   4. no CSP violation (securitypolicyviolation events, CSP reports, console),
 //      no console error, no page error, no request leaving the server.
 // The server is closed at the end, and the test checks that its port is no
@@ -238,14 +243,17 @@ async function main() {
     await page.click('#rec-stop');
     const r = await waitState('rec-status', 'recorded');
     const captured = Number(r.captured);
-    check(r.state === 'recorded' && captured >= 48000 * 2, `recorded: ${r.text}`);
+    const rate = Number(r.rate);
+    const encoded = Number(r.samples);
+    check(r.state === 'recorded' && encoded >= 48000 * 2, `recorded: ${r.text}`);
+    check(rate > 0 && encoded === Math.ceil((captured * 48000) / rate), `captured at the track's rate: ${captured} at ${rate} Hz -> ${encoded} at 48 kHz`);
     check(Number(r.dropped) === 0, `capture worklet: ${r.dropped} quanta dropped`);
     await page.click('#rec-play');
     const p = await waitState('rec-status', 'played');
-    check(p.state === 'played' && Number(p.decoded) === captured, `round trip: ${p.decoded} samples decoded and played, ${captured} captured`);
+    check(p.state === 'played' && Number(p.decoded) === encoded, `round trip: ${p.decoded} samples decoded and played, ${encoded} encoded`);
     await page.click('#stream-rec');
     const s = await waitState('stream-status', 'played');
-    check(s.state === 'played' && Number(s.played) === captured, `recording streamed through the AudioWorklet: ${s.played} of ${captured} samples, ${s.underruns} underrun(s)`);
+    check(s.state === 'played' && Number(s.played) === encoded, `recording streamed through the AudioWorklet: ${s.played} of ${encoded} samples, ${s.underruns} underrun(s)`);
     const dl = page.waitForEvent('download');
     await page.click('#rec-download');
     const download = await dl;
@@ -254,6 +262,63 @@ async function main() {
     for await (const c of stream) dlBytes += c.length;
     check(download.suggestedFilename() === 'recording.opus' && dlBytes === Number(r.bytes),
       `download: ${download.suggestedFilename()}, ${dlBytes} bytes (recording ${r.bytes} bytes)`);
+
+    // 3b: the microphone at 48000, 44100 and 16000 Hz (the track's rate stubbed; Chromium
+    // resamples its fake device to the capture context).
+    for (const micRate of [48000, 44100, 16000]) {
+      const p2 = await context.newPage();
+      p2.on('console', (m) => {
+        if (m.type() === 'error') consoleErrors.push(m.text());
+      });
+      p2.on('pageerror', (e) => pageErrors.push(String(e)));
+      await p2.addInitScript((mr) => {
+        const gs = MediaStreamTrack.prototype.getSettings;
+        MediaStreamTrack.prototype.getSettings = function () {
+          const o = gs.call(this);
+          if (this.kind === 'audio') o.sampleRate = mr;
+          return o;
+        };
+        /** @type {any} */ (window).capRates = [];
+        const AC = window.AudioContext;
+        window.AudioContext = class extends AC {
+          /** @param {AudioContextOptions} [o] */
+          constructor(o) {
+            super(o);
+            /** @type {any} */ (window).capRates.push(this.sampleRate);
+          }
+        };
+        /** @type {any} */ (window).cspViolations = [];
+        document.addEventListener('securitypolicyviolation', (e) => {
+          /** @type {any} */ (window).cspViolations.push(`${e.violatedDirective} ${e.blockedURI}`);
+        });
+      }, micRate);
+      await p2.goto(`${origin}/demo/index.html`);
+      const wait2 = async (/** @type {string} */ id, /** @type {string} */ state) => {
+        await p2.waitForFunction(([i, st]) => {
+          const x = document.getElementById(i)?.dataset.state;
+          return x === st || x === 'error';
+        }, [id, state], { timeout: 120000 });
+        return p2.$eval(`#${id}`, (e) => ({ ...e.dataset, text: e.textContent }));
+      };
+      await p2.click('#rec-start');
+      await wait2('rec-status', 'recording');
+      await p2.waitForTimeout(2500);
+      await p2.click('#rec-stop');
+      const r2 = await wait2('rec-status', 'recorded');
+      await p2.click('#rec-play');
+      const p3 = await wait2('rec-status', 'played');
+      const cap2 = Number(r2.captured);
+      const dec = Number(p3.decoded);
+      const want = (cap2 * 48000) / micRate;
+      const rates = await p2.evaluate(() => /** @type {any} */ (window).capRates);
+      check(rates.includes(micRate) && Number(r2.rate) === micRate, `mic at ${micRate} Hz: a capture context at ${micRate} Hz (contexts ${rates.join(', ')})`);
+      check(p3.state === 'played' && dec === Number(r2.samples) && Math.abs(dec - want) <= (1920 * 48000) / micRate
+        && (micRate !== 48000 || dec === cap2) && cap2 >= 2 * micRate,
+        `mic at ${micRate} Hz: ${cap2} captured -> ${dec} decoded (x 48000 / rate = ${want.toFixed(1)})`);
+      const v2 = await p2.evaluate(() => /** @type {any} */ (window).cspViolations);
+      check(v2.length === 0, `mic at ${micRate} Hz: securitypolicyviolation events: ${v2.length}`);
+      await p2.close();
+    }
 
     // 4: CSP, console, network.
     const violations = await page.evaluate(() => /** @type {any} */ (window).cspViolations);

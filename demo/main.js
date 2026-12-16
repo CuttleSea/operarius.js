@@ -3,7 +3,10 @@
 //
 // The codec runs in a module worker (codec-worker.js); audio goes in and out
 // through Web Audio and two AudioWorklets (capture-worklet.js,
-// stream-player-worklet.js). Everything shown from a file (its tags above
+// stream-player-worklet.js). Playback runs in one AudioContext at 48 kHz;
+// each recording runs in its own AudioContext at the microphone track's
+// rate (Firefox refuses to connect a microphone to a context at another
+// rate), and the worker resamples it to 48 kHz (resampler.js). Everything shown from a file (its tags above
 // all) is set with textContent, never as HTML. Each status element carries
 // its state in data- attributes, which test/browser/demo.mjs reads.
 
@@ -225,7 +228,7 @@ async function decodeFile() {
 
 // --- 2. record from the microphone ------------------------------------------------
 
-/** @type {{ id: number, stream: MediaStream, node: AudioWorkletNode, source: MediaStreamAudioSourceNode, mute: GainNode } | null} */
+/** @type {{ id: number, stream: MediaStream, cap: AudioContext, node: AudioWorkletNode, source: MediaStreamAudioSourceNode, mute: GainNode } | null} */
 let rec = null;
 /** @type {Uint8Array | null} */
 let recording = null;
@@ -233,11 +236,25 @@ let recording = null;
 async function recordStart() {
   const el = $('rec-status');
   $('rec-start').toggleAttribute('disabled', true);
+  /** @type {MediaStream | null} */
+  let stream = null;
+  /** @type {AudioContext | null} */
+  let cap = null;
   try {
-    const c = await audioReady();
-    const stream = await navigator.mediaDevices.getUserMedia({
+    await audioReady(); // the playback context, started by this click
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
     });
+    // The capture context runs at the track's own rate (the browser's default rate when the track does not say).
+    const track = stream.getAudioTracks()[0];
+    const want = track && typeof track.getSettings === 'function' ? track.getSettings().sampleRate : undefined;
+    cap = typeof want === 'number' && want > 0
+      ? new AudioContext({ sampleRate: want, latencyHint: 'interactive' })
+      : new AudioContext({ latencyHint: 'interactive' });
+    if (cap.state === 'suspended') cap.resume();
+    await cap.audioWorklet.addModule(new URL('./capture-worklet.js', import.meta.url));
+    const c = cap;
+    const rate = Math.round(c.sampleRate);
     const source = c.createMediaStreamSource(stream);
     // One output, muted and connected, so that every browser runs process().
     const node = new AudioWorkletNode(c, 'operarius-capture', { numberOfInputs: 1, numberOfOutputs: 1 });
@@ -246,7 +263,7 @@ async function recordStart() {
     const ch = new MessageChannel();
     node.port.postMessage(ch.port1, [ch.port1]);
     const bitrate = Number(/** @type {HTMLSelectElement} */ ($('bitrate')).value);
-    const id = startJob({ type: 'rec-start', port: ch.port2, bitrate }, (m) => {
+    const id = startJob({ type: 'rec-start', port: ch.port2, bitrate, rate }, (m) => {
       if (m.type === 'rec-started') {
         source.connect(node);
         node.connect(mute);
@@ -255,7 +272,7 @@ async function recordStart() {
         $('rec-stop').toggleAttribute('disabled', false);
       } else if (m.type === 'recorded') {
         handlers.delete(id);
-        recordDone(m.bytes, m.samples, m.dropped);
+        recordDone(m.bytes, m.samples, m.dropped, m.captured, m.rate);
       } else if (m.type === 'error') {
         handlers.delete(id);
         recordCleanup();
@@ -263,9 +280,13 @@ async function recordStart() {
         $('rec-start').toggleAttribute('disabled', false);
       }
     }, [ch.port2]);
-    rec = { id, stream, node, source, mute };
+    rec = { id, stream, cap, node, source, mute };
   } catch (err) {
-    recordCleanup();
+    if (rec) recordCleanup();
+    else {
+      if (stream) for (const t of stream.getTracks()) t.stop();
+      if (cap) cap.close();
+    }
     setStatus(el, 'error', `Could not record: ${/** @type {Error} */ (err).message}`);
     $('rec-start').toggleAttribute('disabled', false);
   }
@@ -284,21 +305,25 @@ function recordCleanup() {
   rec.source.disconnect();
   rec.node.disconnect();
   rec.mute.disconnect();
+  rec.cap.close();
   rec = null;
 }
 
 /**
  * @param {Uint8Array} bytes
- * @param {number} samples
+ * @param {number} samples at 48 kHz
  * @param {number} dropped
+ * @param {number} captured at the microphone's rate
+ * @param {number} rate the microphone's (the capture context's) rate
  */
-function recordDone(bytes, samples, dropped) {
+function recordDone(bytes, samples, dropped, captured, rate) {
   recordCleanup();
   revokeDownload();
   recording = bytes;
   const lost = dropped > 0 ? `; ${dropped} audio quanta dropped (the encoder fell behind)` : '';
-  setStatus($('rec-status'), 'recorded', `${seconds(samples)} recorded (${samples} samples), ${bytes.length} bytes${lost}.`, {
-    captured: samples, bytes: bytes.length, dropped,
+  const from = rate !== 48000 ? `; the microphone ran at ${rate} Hz, resampled to 48 kHz` : '';
+  setStatus($('rec-status'), 'recorded', `${seconds(samples)} recorded (${samples} samples), ${bytes.length} bytes${from}${lost}.`, {
+    samples, captured, rate, bytes: bytes.length, dropped,
   });
   $('rec-start').toggleAttribute('disabled', false);
   $('rec-play').toggleAttribute('disabled', false);

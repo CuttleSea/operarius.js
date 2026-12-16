@@ -37,9 +37,16 @@ CELT decoder, and the Stage 1 range coder and packet layer).
 2. **Record from the microphone**: `getUserMedia` → an AudioWorklet
    (`demo/capture-worklet.js`) that copies the input into blocks from a
    pool made once and transfers them to the worker over a `MessagePort`
-   → `OggOpus.Writer` (mode `'auto'`, the bitrate selectable) → the file
+   → a resampler to 48 kHz (`demo/resampler.js`: windowed sinc, centred,
+   untouched at 48 kHz) → `OggOpus.Writer` (mode `'auto'`, the bitrate
+   selectable) → the file
    is played back by decoding it again, and downloaded through a Blob URL
    that is revoked after use, when replaced and when the page goes away.
+   The recording runs in its own AudioContext at the microphone track's
+   rate (`getSettings().sampleRate`, else the browser's default rate):
+   Firefox refuses to connect a microphone to a context at another rate
+   (`NotSupportedError`; 44.1 kHz and Bluetooth 16 or 24 kHz microphones are
+   common). Playback runs in a context at 48 kHz.
 3. **Stream through an AudioWorklet**: the reader in the worker feeds a
    ring buffer inside an AudioWorklet (`demo/stream-player-worklet.js`),
    paced by the worklet's reports, which plays it as it arrives.
@@ -84,8 +91,12 @@ checks: a JS-written file (mode `'auto'`, with a hostile tag) and an
 page bit-exactly as in Node and play to the end, the hostile tag appears as
 text and makes no element, both stream through the worklet ring with every
 sample played; a recording comes back from record → encode → decode with
-exactly the samples captured (none dropped), plays, streams and downloads
-with the same bytes; no CSP violation (events, reports, console), no
+ceil(captured × 48000 / rate) samples (none dropped; Chromium's fake device
+says 44.1 kHz, so this goes through the resampler), plays, streams and
+downloads with the same bytes; with the track's rate stubbed to 48000, 44100
+and 16000 the capture context runs at that rate and the round trip length is
+captured × 48000 / rate within one capture block (exactly the samples
+captured at 48000); no CSP violation (events, reports, console), no
 console or page error, no request leaving the server. It closes the server
 and checks that its port is no longer listening.
 
