@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>operarius.js — browser demo</title>
+<link rel="stylesheet" href="demo.css">
+<script type="module" src="main.js"></script>
+</head>
+<body>
+<main>
+<h1>operarius.js — browser demo</h1>
+<p>A pure-JavaScript Opus codec. Everything runs in this page: nothing is uploaded or sent anywhere.</p>
+<p id="support" class="status"></p>
+
+<section>
+<h2>1. Decode and play a file</h2>
+<p>Pick an Ogg Opus file (<code>.opus</code>). It is read in chunks by the streaming reader in a worker, then played through Web Audio.</p>
+<p><input id="file" type="file" accept=".opus,.ogg,audio/ogg,audio/opus"></p>
+<p><button id="play-file" type="button" disabled>Play again</button> <button id="stop-file" type="button" disabled>Stop</button></p>
+<output id="file-status" class="status"></output>
+<dl id="file-info"></dl>
+<h3>Tags</h3>
+<ul id="file-tags"></ul>
+</section>
+
+<section>
+<h2>2. Record from the microphone</h2>
+<p>An AudioWorklet hands blocks of samples to a worker, which encodes them (mode <code>auto</code>: SILK, hybrid or CELT as libopus would choose) into an Ogg Opus file.</p>
+<p><label>Bitrate <select id="bitrate">
+<option value="12000">12 kbit/s</option>
+<option value="24000" selected>24 kbit/s</option>
+<option value="32000">32 kbit/s</option>
+<option value="64000">64 kbit/s</option>
+<option value="96000">96 kbit/s</option>
+</select></label></p>
+<p><button id="rec-start" type="button">Record</button> <button id="rec-stop" type="button" disabled>Stop</button></p>
+<output id="rec-status" class="status"></output>
+<p><button id="rec-play" type="button" disabled>Play the recording</button> <button id="rec-download" type="button" disabled>Download .opus</button></p>
+</section>
+
+<section>
+<h2>3. Stream through an AudioWorklet</h2>
+<p>The same reader feeds a ring buffer inside an AudioWorklet, which plays it as it arrives (the file from section 1, or the recording from section 2).</p>
+<p><button id="stream-file" type="button" disabled>Stream the file</button> <button id="stream-rec" type="button" disabled>Stream the recording</button></p>
+<output id="stream-status" class="status"></output>
+</section>
+</main>
+</body>
+</html>

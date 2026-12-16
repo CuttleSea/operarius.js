@@ -26,6 +26,98 @@ target runtime.
 CELT-only encoder, the Stage 3 decoder: SILK, hybrid and CELT, the Stage 2
 CELT decoder, and the Stage 1 range coder and packet layer).
 
+### Stage 6.2 — browser demo
+
+`demo/` is a page that uses the library as it is, with no build step:
+
+1. **Decode and play a file**: a local `.opus` file is read in chunks by
+   `OggOpus.Reader` in a module worker (`demo/codec-worker.js`) and played
+   through Web Audio; the page shows the channels, the duration, the decode
+   time and the tags (as text only, capped, never as HTML).
+2. **Record from the microphone**: `getUserMedia` → an AudioWorklet
+   (`demo/capture-worklet.js`) that copies the input into blocks from a
+   pool made once and transfers them to the worker over a `MessagePort`
+   → `OggOpus.Writer` (mode `'auto'`, the bitrate selectable) → the file
+   is played back by decoding it again, and downloaded through a Blob URL
+   that is revoked after use, when replaced and when the page goes away.
+3. **Stream through an AudioWorklet**: the reader in the worker feeds a
+   ring buffer inside an AudioWorklet (`demo/stream-player-worklet.js`),
+   paced by the worklet's reports, which plays it as it arrives.
+
+The worklets' `process()` allocates nothing; the encoder and the decoder run
+in the worker, off the main thread and off the audio thread.
+
+**Opening it locally.** Serve the repository's root over HTTP (module
+scripts, workers and worklets do not load from `file://`) and open
+`/demo/index.html` on `localhost` (microphone access needs a secure
+context: `https` or `localhost`). Any static server will do, for example
+`python3 -m http.server --bind 127.0.0.1 8000`. Nothing is uploaded or
+fetched from anywhere else.
+
+**Content Security Policy.** The page runs under
+
+```
+default-src 'self'; script-src 'self'; worker-src 'self'
+```
+
+with no inline script or style, no `eval`, no WebAssembly, no `blob:`
+workers and no external resource (no CDN, fonts or analytics). It needs the
+library's modules (`*.js`, `core/`, `celt/`, `silk/`) on the same origin as
+`demo/`. No cross-origin isolation (COOP/COEP) is needed: the worklets talk
+to the worker over message ports, not `SharedArrayBuffer`.
+
+**The browser test.** `test/browser/demo.mjs` runs outside `node --test`
+(under `node --test` it registers one skipped test). Playwright is not a
+dependency of this repository: the test resolves it from `$PLAYWRIGHT_DIR`
+(or the current directory) and uses whatever Chromium that Playwright has.
+
+```sh
+PLAYWRIGHT_DIR=/path/to/a/playwright/install node test/browser/demo.mjs
+```
+
+It serves `demo/` and the modules from a static server of its own on
+127.0.0.1 with the CSP above as a response header (and a `report-uri` on the
+same server), opens the page in headless Chromium with a fake microphone
+(`--use-fake-device-for-media-stream --use-fake-ui-for-media-stream`) and
+checks: a JS-written file (mode `'auto'`, with a hostile tag) and an
+`opusenc`-written one (when `$OPERARIUS_REF` has `opusenc`) decode in the
+page bit-exactly as in Node and play to the end, the hostile tag appears as
+text and makes no element, both stream through the worklet ring with every
+sample played; a recording comes back from record → encode → decode with
+exactly the samples captured (none dropped), plays, streams and downloads
+with the same bytes; no CSP violation (events, reports, console), no
+console or page error, no request leaving the server. It closes the server
+and checks that its port is no longer listening.
+
+**Browser support.**
+
+| Browser | Status | Needs (MDN browser-compat-data) |
+|---|---|---|
+| Chromium | tested: Chromium 151 headless, all checks pass | AudioWorklet 66, module workers 80, `Blob.stream()` 76, `AudioContext` `sampleRate` option 74 |
+| Firefox | not tested yet (manual check below) | module workers **114**, AudioWorklet 76, `Blob.stream()` 69, `sampleRate` option 61, `getUserMedia` 36 |
+| Safari | not tested yet (manual check below) | module workers **15**, AudioWorklet 14.1, `Blob.stream()` 14.1, `sampleRate` option 14.1, `getUserMedia` 11 |
+
+The oldest versions that run the demo are therefore Firefox 114 and
+Safari 15 (iOS 15), set by module workers. Manual check in Firefox and
+Safari (desktop and mobile), on a local server as above:
+
+1. Open the page: the line under the title says all features are present.
+2. Pick an `.opus` file (stereo, a few seconds): channels, duration and tags
+   appear, and it plays to the end; "Stream the file" plays it again
+   without clicks or gaps.
+3. Record about 5 s at 24 kbit/s: the browser asks for the microphone once;
+   the status shows the length, the size and no dropped quanta. "Play the
+   recording" plays it back; "Stream the recording" too; "Download .opus"
+   saves a file another player (VLC, `opusinfo`) opens.
+4. Record again at 96 kbit/s: no dropped quanta (the encoder keeps up).
+5. Open the developer console: no errors and no CSP messages.
+
+A point to watch in Firefox: the page asks for a 48 kHz `AudioContext`
+(the codec's only rate); if the microphone runs at another rate, connecting
+the browser must resample it, which could not be checked here (Firefox
+was not available on the test machine). The recording's status shows the
+error if connecting fails.
+
 ### Stage 5.1
 
 - `encoder.js`: a new option `mode: 'auto' | 'silk' | 'hybrid' | 'celt'`

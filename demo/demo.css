@@ -1,0 +1,15 @@
+/* SPDX-License-Identifier: LGPL-3.0-or-later */
+body { font-family: system-ui, sans-serif; line-height: 1.45; margin: 0; padding: 1rem; color: #1b1b1b; background: #fafafa; }
+main { max-width: 46rem; margin: 0 auto; }
+section { border-top: 1px solid #ccc; padding-top: 0.5rem; margin-top: 1.25rem; }
+.status { display: block; min-height: 1.4em; font-family: ui-monospace, monospace; font-size: 0.9rem; white-space: pre-wrap; }
+.status.error { color: #a40000; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.1rem 1rem; }
+dt { font-weight: 600; }
+dd { margin: 0; }
+#file-tags li { overflow-wrap: anywhere; }
+button { padding: 0.3rem 0.8rem; }
+@media (prefers-color-scheme: dark) {
+  body { color: #e8e8e8; background: #161616; }
+  .status.error { color: #ff8080; }
+}
