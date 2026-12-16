@@ -298,8 +298,12 @@ export function checkLimitCase(r) {
       if (st && r.samples > st.samplesConcealed + 21 * 5760) fails.push(`${r.samples} samples of audio made`);
       break;
     case 'live-undecodable2':
-      // Packets that do not decode are concealed within the budget, the rest is silence.
+      // Packets that do not decode are concealed within the budget; the rest
+      // is a 'gap' event, never made: the audio is what the budget paid for.
       if (st && (st.packetsLost === 0 || st.samplesBudgetLimited === 0)) fails.push(`packets lost ${st.packetsLost}, budget-limited ${st.samplesBudgetLimited}`);
+      if (st && r.samples !== st.samplesConcealed) fails.push(`${r.samples} samples of audio for ${st.samplesConcealed} concealed`);
+      if (st && (r.gap !== st.samplesGap || r.samples + r.gap !== 10 * 255 * 5760)) fails.push(`gap ${r.gap} (stats ${st.samplesGap}), timeline ${r.samples + r.gap}`);
+      if (r.samples * r.channels > CONCEAL_PER_BYTE * r.bytes) fails.push(`${r.samples} samples x ${r.channels} channels of audio from ${r.bytes} bytes`);
       break;
     case 'strict-plc255':
       if (!/maxChannels/.test(r.threw)) fails.push(`not refused (${r.threw || 'read'})`);

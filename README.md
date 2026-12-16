@@ -95,8 +95,8 @@ CELT decoder, and the Stage 1 range coder and packet layer).
   `'gap'` event (`link`, `samples`) that the reader does not fill.
   Concealment is paid from a budget earned by the bytes of valid pages
   (256 channel-samples per byte, at most 480 ms per accepted channel
-  kept): when it is spent, the gap goes to the `'gap'` event and a packet
-  that does not decode is output as silence. Only lost packets are
+  kept): when it is spent, the rest of a gap, or of a packet that does
+  not decode, goes to a `'gap'` event. Only lost packets are
   concealed: an empty packet on a page with no page lost does not fill a
   granule gap. Duplicated and out-of-order pages are dropped; each new
   beginning-of-stream page with an OpusHead starts a new link (a

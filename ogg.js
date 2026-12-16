@@ -781,7 +781,8 @@ const RESYNC_BUDGET_PER_BYTE = 64;
 
 /**
  * @typedef {object} LiveGapEvent silence in the timeline that the reader does not make: the
- * part of a gap beyond the concealment (120 ms at most, less when the concealment budget is spent)
+ * part of a gap beyond the concealment (120 ms at most, less when the concealment budget is spent),
+ * or of a packet that does not decode beyond the concealment budget
  * @property {'gap'} type
  * @property {number} link
  * @property {number} samples samples per channel of silence (48 kHz)
@@ -801,8 +802,8 @@ const RESYNC_BUDGET_PER_BYTE = 64;
  *    of a gap; the rest is a 'gap' event (silence, not made by the
  *    reader). Concealment is charged to a budget earned by the valid pages
  *    (256 channel-samples per byte, at most 480 ms per accepted channel kept):
- *    when it is spent, a gap goes to the 'gap' event and a packet that
- *    does not decode is output as silence. Only lost packets are
+ *    when it is spent, the rest of a gap, or of a packet that does not
+ *    decode, is a 'gap' event. Only lost packets are
  *    concealed: an empty packet does not stand for a gap;
  *  * duplicated pages are dropped;
  *  * a new beginning-of-stream page with an OpusHead starts a new link (a
@@ -1231,14 +1232,40 @@ export class OggOpusLiveReader {
     link.discard -= pre;
     const ws = trim + pre;
     const we = keep;
-    // The gap event covers [g0, g1) of the timeline; the audio before it
-    // goes to block a, the audio after it to block b.
-    const g0 = gapN > 0 ? plc : Infinity;
-    const g1 = gapN > 0 ? plc + gapN : Infinity;
-    const aEnd = Math.min(we, g0);
-    const bStart = Math.max(ws, g1);
-    const a = makeBlock(C, aEnd - ws);
-    const b = makeBlock(C, we - bStart);
+    // The output, in timeline order: audio blocks and 'gap' events, cut to
+    // [ws, we). A page with no gap is one block (made at its final size);
+    // a gap (the rest of the gap before the page, or the part of a packet
+    // that does not decode beyond the concealment budget) ends the block
+    // and starts a 'gap' event; after a packet's gap, each packet of the
+    // page gets its own block.
+    /** @type {({ pcm: Float32Array[], concealed: number } | { gap: number })[]} */
+    const evs = [];
+    /** @type {{ pcm: Float32Array[], start: number, end: number, concealed: number } | null} */
+    let cur = null;
+    /** @param {number} start @param {number} end */
+    const open = (start, end) => {
+      start = Math.max(start, ws);
+      end = Math.min(end, we);
+      cur = end > start ? { pcm: /** @type {Float32Array[]} */ (makeBlock(C, end - start)), start, end, concealed: 0 } : null;
+    };
+    /** End the current block at upTo (what is filled is output). @param {number} upTo */
+    const close = (upTo) => {
+      if (cur === null) return;
+      const len = Math.min(upTo, cur.end) - cur.start;
+      if (len > 0) {
+        const pcm = len === cur.end - cur.start ? cur.pcm : cur.pcm.map((x) => x.subarray(0, len));
+        evs.push({ pcm, concealed: Math.min(cur.concealed, len) });
+      }
+      cur = null;
+    };
+    /** A gap over [from, to) of the timeline. @param {number} from @param {number} to */
+    const gapOver = (from, to) => {
+      const len = Math.min(to, we) - Math.max(from, ws);
+      if (len <= 0) return;
+      const last = evs[evs.length - 1];
+      if (last !== undefined && 'gap' in last) last.gap += len;
+      else evs.push({ gap: len });
+    };
     let pos = 0; // the timeline position of what is made next
     /**
      * Put len interleaved samples of src at the timeline position pos.
@@ -1246,26 +1273,28 @@ export class OggOpusLiveReader {
      * @param {number} len
      */
     const put = (src, len) => {
-      let i = Math.max(0, ws - pos);
-      const end = Math.min(len, we - pos);
-      for (; i < end; i++) {
-        const t = pos + i;
-        let blk;
-        let w;
-        if (t < g0) {
-          blk = /** @type {Float32Array[]} */ (a);
-          w = t - ws;
-        } else if (t >= g1) {
-          blk = /** @type {Float32Array[]} */ (b);
-          w = t - bStart;
-        } else continue;
-        for (let c = 0; c < C; c++) blk[c][w] = src[i * C + c];
+      if (cur !== null) {
+        const blk = cur.pcm;
+        const i0 = Math.max(0, cur.start - pos);
+        const i1 = Math.min(len, cur.end - pos);
+        for (let i = i0, w = pos + i0 - cur.start; i < i1; i++, w++) for (let c = 0; c < C; c++) blk[c][w] = src[i * C + c];
       }
       pos += len;
     };
-    let concealedA = this.conceal(plc, put);
-    pos += gapN;
-    let concealedB = 0;
+    if (gapN > 0) {
+      open(0, plc);
+      if (cur !== null) cur.concealed += this.conceal(plc, put);
+      else this.conceal(plc, put);
+      close(pos);
+      gapOver(plc, plc + gapN);
+      pos += gapN;
+      open(pos, total);
+    } else {
+      open(0, total);
+      const made = this.conceal(plc, put);
+      if (cur !== null) cur.concealed += made;
+    }
+    let split = false; // a packet's gap was output: one block per packet from here
     for (let k = first; k < packets.length; k++) {
       const p = packets[k];
       const n = durs[k - first];
@@ -1273,38 +1302,40 @@ export class OggOpusLiveReader {
         if (p !== null) this.stats.packetsLost++;
         continue;
       }
+      if (split) {
+        close(pos);
+        open(pos, pos + n);
+      }
       const got = dec.decodeFloat(p, p.length, link.pcm, MAX_FRAME, 0);
       if (got < 0) {
         this.stats.packetsLost++;
-        // Concealed as far as the budget allows; the rest is silence.
+        // Concealed as far as the budget allows; the rest is a gap.
         const m = Math.min(n, Math.floor(this.concealBudget / C));
         this.concealBudget -= m * C;
         this.stats.samplesBudgetLimited += n - m;
         const made = this.conceal(m, put);
-        concealedB += made;
-        pos += n - made;
+        if (cur !== null) cur.concealed += made;
+        if (made < n) {
+          close(pos);
+          gapOver(pos, pos + n - made);
+          pos += n - made;
+          split = true;
+        }
       } else {
         put(link.pcm, Math.min(got, n));
         pos += n - Math.min(got, n);
       }
     }
-    if (gapN === 0) {
-      concealedA += concealedB;
-      concealedB = 0;
-    }
-    const gapOut = Math.max(0, Math.min(we, g1) - Math.max(ws, g0));
-    if (a !== null) {
-      this.samples += aEnd - ws;
-      out.push({ type: 'audio', link: link.index, pcm: a, concealed: Math.min(concealedA, aEnd - ws) });
-    }
-    if (gapOut > 0) {
-      this.samples += gapOut;
-      this.stats.samplesGap += gapOut;
-      out.push({ type: 'gap', link: link.index, samples: gapOut });
-    }
-    if (b !== null) {
-      this.samples += we - bStart;
-      out.push({ type: 'audio', link: link.index, pcm: b, concealed: Math.min(concealedB, we - bStart) });
+    close(we);
+    for (const ev of evs) {
+      if ('gap' in ev) {
+        this.samples += ev.gap;
+        this.stats.samplesGap += ev.gap;
+        out.push({ type: 'gap', link: link.index, samples: ev.gap });
+      } else {
+        this.samples += ev.pcm[0].length;
+        out.push({ type: 'audio', link: link.index, pcm: ev.pcm, concealed: ev.concealed });
+      }
     }
   }
 
