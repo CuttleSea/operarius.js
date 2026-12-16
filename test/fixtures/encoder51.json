@@ -1,0 +1,72 @@
+{
+ "about": "sha256 over (u32 BE length, u32 BE final range, packet) of the shipped encoder (portable PVQ search) in the modes auto/silk/hybrid for tools/encoder-reference.mjs generate(signal, 0.5 s); every packet decoded by libopus 1.6.1 without error and bit-exactly by decoder.js, and byte-identical to libopus with the SSE2 search, when written",
+ "seconds": 0.5,
+ "encodes": [
+  {
+   "signal": "chord",
+   "channels": 2,
+   "frameSize": 960,
+   "bitrate": 24000,
+   "vbr": "cvbr",
+   "mode": "auto",
+   "packets": 25,
+   "bytes": 1584,
+   "sha256": "d8b606732f49ad0727d7c05ad5ded18e2343b3660abe91bbe39351dc660b96ca"
+  },
+  {
+   "signal": "sweep",
+   "channels": 1,
+   "frameSize": 960,
+   "bitrate": 12000,
+   "vbr": "vbr",
+   "mode": "silk",
+   "packets": 25,
+   "bytes": 1228,
+   "sha256": "99f42fc675b8ac2416ac3abcc68b9c8c4c16eaa85d8f6abb508c80b2fa4fabe1"
+  },
+  {
+   "signal": "transients",
+   "channels": 2,
+   "frameSize": 1920,
+   "bitrate": 32000,
+   "vbr": "cbr",
+   "mode": "hybrid",
+   "packets": 12,
+   "bytes": 1920,
+   "sha256": "6c1cc3914f10dc7797411a33af42498faaef0bfc35647095935b911428c94080"
+  },
+  {
+   "signal": "pan",
+   "channels": 2,
+   "frameSize": 2880,
+   "bitrate": 16000,
+   "vbr": "vbr",
+   "mode": "auto",
+   "packets": 8,
+   "bytes": 744,
+   "sha256": "ede4d300effeaea9334407b27bade29f56a589f50a1461cdb0092fbc20b539bb"
+  },
+  {
+   "signal": "noise",
+   "channels": 1,
+   "frameSize": 480,
+   "bitrate": 8000,
+   "vbr": "cbr",
+   "mode": "auto",
+   "packets": 50,
+   "bytes": 500,
+   "sha256": "7ca570adca4b7a9bc0e7e0247554c4b3b36d9c91a34d1396ae30deddfc6c3e79"
+  },
+  {
+   "signal": "tone",
+   "channels": 1,
+   "frameSize": 240,
+   "bitrate": 20000,
+   "vbr": "cvbr",
+   "mode": "hybrid",
+   "packets": 100,
+   "bytes": 1304,
+   "sha256": "52e0c6ebbe5750744861bc85a404a72a39d066edc409b35b30c21b3f4a24be3c"
+  }
+ ]
+}

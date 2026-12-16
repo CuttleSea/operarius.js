@@ -43,11 +43,11 @@ function decodeAll(recs, ch, fs) {
 test('options are checked', () => {
   for (const opts of [null, 5, 'x']) assert.throws(() => new OpusEncoder(/** @type {any} */ (opts)), TypeError);
   for (const channels of [0, 3, -1, 1.5, NaN, '2', 255]) assert.throws(() => new OpusEncoder({ channels: /** @type {any} */ (channels) }), RangeError, `channels ${channels}`);
-  for (const frameMs of [0, 1, 2, 40, 60, 120, NaN, Infinity, '20', 2.49]) assert.throws(() => new OpusEncoder({ frameMs: /** @type {any} */ (frameMs) }), RangeError, `frameMs ${frameMs}`);
+  for (const frameMs of [0, 1, 2, 40, 60, 120, NaN, Infinity, '20', 2.49]) assert.throws(() => new OpusEncoder({ frameMs: /** @type {any} */ (frameMs), mode: 'celt' }), RangeError, `frameMs ${frameMs}`);
   for (const vbr of [0, 1, 'yes', null, 'cvbr']) assert.throws(() => new OpusEncoder({ vbr: /** @type {any} */ (vbr) }), TypeError, `vbr ${vbr}`);
   for (const bitrate of [NaN, Infinity, -Infinity, 1.5, '64000', {}, null, 1e-3]) assert.throws(() => new OpusEncoder({ bitrate: /** @type {any} */ (bitrate) }), TypeError, `bitrate ${String(bitrate)}`);
   for (const bitrate of [0, -1, -64000]) assert.throws(() => new OpusEncoder({ bitrate }), RangeError, `bitrate ${bitrate}`);
-  const enc = new OpusEncoder({ channels: 1 });
+  const enc = new OpusEncoder({ channels: 1, mode: 'celt' });
   assert.throws(() => enc.setBitrate(/** @type {any} */ (NaN)), TypeError);
   assert.throws(() => enc.setBitrate(0), RangeError);
   assert.equal(enc.lookahead, 120);
@@ -64,7 +64,7 @@ test('bitrates are clamped to [500, 750000 x channels] as libopus does', () => {
 });
 
 test('input is checked, and a rejected call leaves the encoder usable', () => {
-  const enc = new OpusEncoder({ channels: 2, frameMs: 2.5 });
+  const enc = new OpusEncoder({ channels: 2, frameMs: 2.5, mode: 'celt' });
   const ok = [new Float32Array(120), new Float32Array(120)];
   const bad = [
     undefined, null, 5, ok[0], [ok[0]], [ok[0], ok[0], ok[0]], [new Float64Array(120), ok[1]],
@@ -115,7 +115,7 @@ test('hostile samples (NaN, infinities, huge, denormal, DC, square) encode and d
 });
 
 test('reset() starts the stream again', () => {
-  const enc = new OpusEncoder({ channels: 2, bitrate: 96000 });
+  const enc = new OpusEncoder({ channels: 2, bitrate: 96000, mode: 'celt' });
   const pcm = [new Float32Array(960), new Float32Array(960)];
   const g = generate('chord', 0.1);
   for (let i = 0; i < 960; i++) {

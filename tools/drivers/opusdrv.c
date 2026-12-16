@@ -45,7 +45,7 @@ static packet *read_bit(const char *path, int *count) {
   if (!f) { perror(path); exit(2); }
   while (fread(h, 1, 8, f) == 8) {
     unsigned len = be32(h);
-    if (len > 1500) { fprintf(stderr, "bad length %u\n", len); exit(2); }
+    if (len > 7656) { fprintf(stderr, "bad length %u\n", len); exit(2); }
     if (n == cap) { cap = cap ? 2 * cap : 256; p = realloc(p, cap * sizeof(*p)); }
     p[n].data = malloc(len ? len : 1);
     p[n].len = (int)len;

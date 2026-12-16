@@ -10,7 +10,9 @@ separate dependency-free ES modules.
   sizes from 2.5 to 60 ms, mono, stereo and multistream (up to 255 channels),
   output at 8, 12, 16, 24 or 48 kHz, packet loss concealment and in-band FEC.
 - **Encoder**: CELT-only first (fullband, 2.5–20 ms, mono, stereo and
-  multistream up to 8 channels, CBR and VBR).
+  multistream up to 8 channels, CBR and VBR), then SILK and hybrid
+  (Stage 5.1: 2.5–60 ms, the mode and bandwidth chosen as libopus chooses
+  them).
 - **Ogg Opus**: read and write, channel mapping families 0, 1 and 255.
 
 Sources: RFC 6716 (with its test vectors and `opus_compare`), RFC 8251,
@@ -19,9 +21,107 @@ target runtime.
 
 ## Status
 
-**Stage 5 of 7** — Ogg Opus files and multistream (on top of the Stage 4
+**Stage 5.1 of 7** — SILK and hybrid encoding and a live Ogg reading mode
+(on top of the Stage 5 Ogg Opus files and multistream, the Stage 4
 CELT-only encoder, the Stage 3 decoder: SILK, hybrid and CELT, the Stage 2
 CELT decoder, and the Stage 1 range coder and packet layer).
+
+### Stage 5.1
+
+- `encoder.js`: a new option `mode: 'auto' | 'silk' | 'hybrid' | 'celt'`
+  (default `'auto'`).
+
+  ```js
+  const enc = new OpusEncoder({ channels: 2, bitrate: 24000, frameMs: 20 }); // mode 'auto'
+  const packet = enc.encode([left, right]); // SILK, hybrid or CELT, as libopus picks
+  enc.setMode('hybrid');                    // as OPUS_SET_FORCE_MODE; 'auto' again to release
+  enc.setBitrate(64000);                    // a mode switch, with libopus's redundancy
+  enc.lookahead;                            // 312 samples ('celt': 120)
+  ```
+
+  `'auto'`, `'silk'` and `'hybrid'` are libopus 1.6.1's
+  `opus_encode_float()` for `OPUS_APPLICATION_AUDIO` at complexity 10 with
+  the tonality analysis off (`'silk'` and `'hybrid'` set
+  `OPUS_SET_FORCE_MODE`): the SILK float encoder (`silk/encoder.js`,
+  `silk/enc_float.js`: VAD, pitch, LPC and noise-shaping analysis,
+  `silk/enc_fixed.js`: gains, NLSF and LTP quantisation, stereo
+  prediction, the indices and pulses, the resamplers, `silk/nsq.js`: the
+  noise-shaping quantiser with delayed decision, `silk/enc_tables.js`
+  generated from libopus by `tools/gen-silk-enc-tables.mjs`), the hybrid
+  path (the SILK/CELT rate split, the high-band gain, CELT from band 17
+  with the SILK signal type), the mode, bandwidth and stereo decisions from
+  the bitrate, channels and frame size (with libopus's hysteresis; no
+  speech/music analysis, so the voice estimate is libopus's default),
+  mode switches with libopus's redundant CELT frames and transitions, and
+  frames of 10 to 60 ms (40 and 60 ms SILK and hybrid frames are packets
+  of 20 ms frames built as libopus builds them; CELT at 40 and 60 ms is
+  repacketised). A forced `'silk'` still becomes hybrid where libopus's
+  bandwidth rule asks for a super-wideband or fullband bandwidth (libopus
+  does the same). Packets are up to 3828 bytes (`encodeInto` needs that
+  much room). `'celt'` is the Stage 4 encoder unchanged
+  (`OPUS_APPLICATION_RESTRICTED_CELT`, 2.5–20 ms): its packets are
+  byte-identical to Stage 4's. **The default is now `'auto'`**: pass
+  `mode: 'celt'` for the Stage 4 behaviour.
+- `multistream.js`: `OpusMultistreamEncoder` takes the same `mode`
+  (default `'auto'`); in the surround encoder the coupled streams stay
+  stereo CELT in `'auto'`, `'silk'` and `'hybrid'` as libopus forces them,
+  and the surround analysis covers 40 and 60 ms frames.
+- `ogg.js`: `OggOpus.Writer` and `OggOpus.encode` take `mode` too, but keep
+  `'celt'` as their default so the strict path writes what it wrote before;
+  `mode: 'auto'` writes SILK/hybrid files with a pre-skip of 312.
+- `ogg.js`: `OggOpus.LiveReader`, a live reading mode kept apart from the
+  strict `OggOpus.Reader` (which is unchanged):
+
+  ```js
+  const live = new OggOpus.LiveReader();
+  for (const ev of live.push(chunk)) {            // any chunk sizes
+    if (ev.type === 'link') setup(ev.head.channels, ev.tags); // a new link (tags null if lost)
+    else play(ev.pcm, ev.concealed);              // Float32Array per channel, 48 kHz
+  }
+  live.end();                                     // never throws; returns []
+  live.stats; // bytesSkipped, badPages, pagesLost, pagesDuplicate, pagesIgnored,
+              // packetsLost, samplesConcealed, samplesSkipped
+  ```
+
+  It never throws on the stream's content: it skips to the next valid page
+  after bytes that are not one (bad CRC, garbage); a gap in the page
+  sequence numbers, a packet cut by a lost page or a packet that does not
+  decode goes to the decoder as lost, and the granule positions give the
+  length to conceal (at most 10 s per gap; if the first audio pages are
+  lost the stream is taken to start at granule position 0); duplicated
+  and out-of-order pages are dropped; each new beginning-of-stream page
+  with an OpusHead starts a new link: the decoder is made again for its
+  layout and a `'link'` event (`link`, `serial`, `head`, `tags`) tells
+  the caller; reading starts at the first OpusHead, so a stream joined
+  after its headers is skipped until the next link; no end-of-stream page
+  is needed. Memory is bounded (two pages of input, one packet of at most
+  61440 bytes per stream) and so is the work per input byte (the resync's
+  CRC checks have a budget per input byte). On clean streams and chains
+  its output equals opusfile's streaming mode bit for bit; on damaged
+  streams it keeps the timeline's length where opusfile reports holes.
+
+Gate 5.1 (`tools/encoder51-reference.mjs`): libopus must decode every packet
+of the modes `'auto'`, `'silk'` and `'hybrid'` (no error, the right sample
+count, the encoder's final range) and `decoder.js` must decode it
+bit-exactly like libopus: mono and stereo, every frame size from 2.5 to
+60 ms, CBR, VBR and constrained VBR, 6 to 64 kbit/s and the clamped and
+automatic bitrates, streams whose bitrate and forced mode change while
+encoding, multistream (families 0, 1 and 255, 1 to 8 channels) and hostile
+input; with the reference build's PVQ search every packet must be
+byte-identical to libopus's encoder with the same settings (the drivers
+`tools/drivers/enc51drv.c` and `msdrv.c`). The live reader is checked
+against opusfile's streaming mode (`tools/drivers/ogglivedrv.c`) on clean
+streams (JS-written in every mode and `opusenc`'s) and chains of 3 to 5
+links with different channel counts (bit-exact, the same links), on
+dropped, corrupted and duplicated pages, garbage, cut streams and a stream
+joined after its headers (lengths kept, concealment counted, opusfile's
+result reported), and on hostile streams fed whole and in chunks (no
+exception, bounded time and buffers). A quality table at 8, 12, 16, 24 and
+32 kbit/s against libopus's encoder is printed for information.
+`tools/encoder51-mutations.mjs` checks that deliberate breaks in the new
+code each fail it.
+
+### Stages 1 to 5
 
 - `ogg.js`: Ogg Opus files (`.opus`, RFC 7845), channel mapping families
   0, 1 and 255.
@@ -103,8 +203,8 @@ CELT decoder, and the Stage 1 range coder and packet layer).
   Ported from the libopus 1.6.1 float build with the same float rounding,
   so with the reference build's PVQ search (see below) the packets are
   byte-identical to libopus's.
-- SILK and hybrid encoding, DTX, in-band FEC and the tonality analysis are
-  not part of this stage.
+- SILK and hybrid encoding came in Stage 5.1 (above); DTX, in-band FEC and
+  the tonality analysis are not part of the encoder.
 
 - `decoder.js`: `OpusDecoder` — `decodeFloat(packet, len, pcm, frameSize,
   decodeFec)` decodes any Opus packet (all 32 configurations: SILK-only,
@@ -221,6 +321,8 @@ node tools/encoder-reference.mjs  # Gate 4: the encoder against libopus (decode,
 node tools/encoder-mutations.mjs  # deliberate breaks must fail the Gate 4 harness
 node tools/ogg-reference.mjs  # Gate 5: Ogg Opus and multistream against opusfile, opusenc and libopus
 node tools/ogg-mutations.mjs  # deliberate breaks must fail the Gate 5 harness
+node tools/encoder51-reference.mjs  # Gate 5.1: SILK/hybrid encoding against libopus, the live reader against opusfile
+node tools/encoder51-mutations.mjs  # deliberate breaks must fail the Gate 5.1 harness
 npm test                     # node --test
 ```
 
@@ -251,9 +353,11 @@ npm test                     # node --test
   Commons Attribution 3.0), as mirrored at `media.xiph.org`, pinned by
   SHA-256 in `tools/reference.conf`; the harness reads short excerpts with
   its own small FLAC reader (`tools/flac.mjs`, MD5-checked). The Ogg gate
-  uses the same excerpts and generated signals. No audio is committed;
-  `test/fixtures/ogg.json` holds only SHA-256 hashes of files the writer
-  makes from generated signals.
+  and Gate 5.1 (its quality table included) use the same excerpts and
+  generated signals. No audio is committed;
+  `test/fixtures/ogg.json` and `test/fixtures/encoder51.json` hold only
+  SHA-256 hashes of what the writer and the encoder make from generated
+  signals.
 - Tests that need the reference skip when it is absent.
 
 ## Licence

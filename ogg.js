@@ -30,8 +30,15 @@
 // do not decode, a stream that ends early). Memory is bounded: one page is
 // buffered, a packet may be at most 61440 bytes per Opus stream (the limit
 // RFC 7845 section 6 allows demuxers) and the comment header at most 16 MiB.
+//
+// OggOpus.LiveReader is a separate, forgiving reader for live or damaged
+// streams (it never throws on content): it resyncs to the next valid page,
+// conceals lost pages from the granule positions, drops duplicates, follows
+// chained links (a 'link' event each) and needs no EOS page. The strict
+// reader above does not share its rules.
 
 import { OpusMultistreamDecoder, OpusMultistreamEncoder, VORBIS_LAYOUTS, checkLayout } from './multistream.js';
+import { getNbSamples } from './packet.js';
 
 /** An error in an Ogg Opus stream or in the use of the reader/writer. */
 export class OggOpusError extends Error {
@@ -650,13 +657,566 @@ export class OggOpusReader {
   }
 }
 
+// --- live reader --------------------------------------------------------------------
+
+/** Most concealment for one gap (samples at 48 kHz): 10 s. A longer gap is skipped. */
+const MAX_CONCEAL = 480000;
+/** Resync budget: CRC bytes of failed candidate pages allowed per input byte. */
+const RESYNC_BUDGET_PER_BYTE = 64;
+
+/**
+ * @typedef {object} LiveLinkEvent a new link (logical stream) starts: its headers have been read
+ * @property {'link'} type
+ * @property {number} link index of the link, from 0
+ * @property {number} serial
+ * @property {OpusHead} head
+ * @property {OpusTags | null} tags null when the comment header was lost
+ */
+
+/**
+ * @typedef {object} LiveAudioEvent the audio of one page
+ * @property {'audio'} type
+ * @property {number} link
+ * @property {Float32Array[]} pcm one Float32Array per channel of the link (48 kHz)
+ * @property {number} concealed samples per channel in pcm made by packet loss concealment
+ */
+
+/**
+ * The live Ogg Opus reader: for streams that may be damaged, cut, joined
+ * late or chained (radio, a recording still being written). It never
+ * throws on the stream's content:
+ *  * bytes that are not a valid page are skipped up to the next valid page
+ *    (resync);
+ *  * a missing page (a gap in the page sequence numbers), a packet cut by a
+ *    lost page or a packet that does not decode is handed to the decoder as
+ *    lost: the decoder conceals it, and the length is taken from the granule
+ *    positions, so the timeline keeps its sample count where it can (at
+ *    most 10 s per gap);
+ *  * duplicated pages are dropped;
+ *  * a new beginning-of-stream page with an OpusHead starts a new link (a
+ *    chained stream): the decoder is made again for its channel layout and
+ *    a 'link' event tells the caller;
+ *  * reading starts at the first OpusHead: a stream joined after its
+ *    headers is skipped until the next link starts;
+ *  * no end-of-stream page is needed, and end() never throws.
+ * Memory is bounded (two pages of input, one packet of at most 61440 bytes
+ * per Opus stream, a comment header of at most 16 MiB) and so is the work
+ * per input byte.
+ *
+ *   const live = new OggOpus.LiveReader();
+ *   for (const ev of live.push(chunk)) {
+ *     if (ev.type === 'link') setup(ev.head.channels, ev.tags);
+ *     else play(ev.pcm);
+ *   }
+ */
+export class OggOpusLiveReader {
+  constructor() {
+    /** The current link's identification header. @type {OpusHead | null} */
+    this.head = null;
+    /** The current link's comment header (null if lost or not read yet). @type {OpusTags | null} */
+    this.tags = null;
+    /** The current link's serial number. @type {number | null} */
+    this.serial = null;
+    /** Links started so far. */
+    this.links = 0;
+    /** Samples per channel output so far (all links, concealment included). */
+    this.samples = 0;
+    /** What the reader met so far. */
+    this.stats = {
+      /** bytes skipped while looking for a valid page */
+      bytesSkipped: 0,
+      /** pages refused (bad CRC, bad header) */
+      badPages: 0,
+      /** pages missing (gaps in the sequence numbers) */
+      pagesLost: 0,
+      /** pages dropped as duplicates or out of order */
+      pagesDuplicate: 0,
+      /** pages of other logical streams, or of a stream joined after its headers */
+      pagesIgnored: 0,
+      /** audio packets that did not decode, or were cut by a lost page */
+      packetsLost: 0,
+      /** samples per channel made by concealment */
+      samplesConcealed: 0,
+      /** samples per channel of gaps too long to conceal */
+      samplesSkipped: 0,
+    };
+    this.buf = new Uint8Array(2 * MAX_PAGE);
+    this.bufLen = 0;
+    this.budget = 0;
+    this.link = /** @type {LiveLink | null} */ (null);
+  }
+
+  /**
+   * Feed bytes; returns the events of the pages completed by them.
+   * @param {Uint8Array} chunk
+   * @returns {(LiveLinkEvent | LiveAudioEvent)[]}
+   */
+  push(chunk) {
+    if (!(chunk instanceof Uint8Array)) throw new TypeError('chunk must be a Uint8Array');
+    /** @type {(LiveLinkEvent | LiveAudioEvent)[]} */
+    const out = [];
+    let i = 0;
+    while (i < chunk.length) {
+      const k = Math.min(chunk.length - i, this.buf.length - this.bufLen);
+      this.buf.set(chunk.subarray(i, i + k), this.bufLen);
+      this.bufLen += k;
+      this.budget += RESYNC_BUDGET_PER_BYTE * k;
+      i += k;
+      this.scan(out);
+    }
+    return out;
+  }
+
+  /**
+   * The end of the input. Never throws; returns no more events (every page
+   * is handled as soon as it is complete): an unfinished page or packet is
+   * dropped.
+   * @returns {(LiveLinkEvent | LiveAudioEvent)[]}
+   */
+  end() {
+    if (this.bufLen > 0) {
+      this.stats.bytesSkipped += this.bufLen;
+      this.bufLen = 0;
+    }
+    if (this.link) {
+      this.link.partial = [];
+      this.link.partialLen = 0;
+    }
+    return [];
+  }
+
+  /**
+   * Handle the complete pages in the buffer, skipping what is not a page.
+   * @param {(LiveLinkEvent | LiveAudioEvent)[]} out
+   */
+  scan(out) {
+    const b = this.buf;
+    let off = 0;
+    const end = this.bufLen;
+    while (off < end) {
+      // Find the capture pattern.
+      let at = off;
+      while (at + 4 <= end && !(b[at] === 0x4f && b[at + 1] === 0x67 && b[at + 2] === 0x67 && b[at + 3] === 0x53)) at++;
+      if (at + 4 > end) {
+        // Keep a possible start of "OggS".
+        const keep = Math.min(3, end - off);
+        this.stats.bytesSkipped += end - keep - off;
+        off = end - keep;
+        break;
+      }
+      this.stats.bytesSkipped += at - off;
+      off = at;
+      /** @type {{ page: OggPage, size: number } | null} */
+      let r;
+      try {
+        r = parsePage(b, off, end);
+      } catch {
+        // Not a valid page: skip its capture pattern, or, once the resync
+        // work is over budget, the whole span it claims.
+        this.stats.badPages++;
+        const claimed = claimedSize(b, off, end);
+        this.budget -= claimed;
+        let skip = 1;
+        if (this.budget < 0) {
+          skip = Math.max(1, Math.min(claimed, end - off));
+          this.budget = 0;
+        }
+        this.stats.bytesSkipped += skip;
+        off += skip;
+        continue;
+      }
+      if (r === null) break; // incomplete: wait for more bytes
+      off += r.size;
+      this.page(r.page, out);
+    }
+    if (off > 0) {
+      b.copyWithin(0, off, end);
+      this.bufLen = end - off;
+    }
+  }
+
+  /**
+   * One valid page.
+   * @param {OggPage} pg
+   * @param {(LiveLinkEvent | LiveAudioEvent)[]} out
+   */
+  page(pg, out) {
+    let link = this.link;
+    if (pg.flags & FLAG_BOS) {
+      const isHead = pg.lacing.length > 0 && hasMagic(pg.body, MAGIC_HEAD);
+      // A new link: an Opus BOS page once the current link has audio pages
+      // or has ended, or the first one. Other BOS pages (other streams
+      // multiplexed into the link, a repeated BOS page) are ignored.
+      if (isHead && (link === null || link.audioPages > 0 || link.ended)) {
+        this.startLink(pg);
+      } else {
+        if (link !== null && pg.serial === link.serial) this.stats.pagesDuplicate++;
+        else this.stats.pagesIgnored++;
+      }
+      return;
+    }
+    if (link === null || pg.serial !== link.serial || link.ended) {
+      this.stats.pagesIgnored++;
+      return;
+    }
+    const d = (pg.sequence - link.nextSeq) >>> 0;
+    let lostBefore = false;
+    if (d >= 0x80000000) {
+      // An old page again (or out of order): drop it.
+      this.stats.pagesDuplicate++;
+      return;
+    }
+    if (d > 0) {
+      this.stats.pagesLost += d;
+      lostBefore = true;
+      if (link.partial.length > 0) this.stats.packetsLost++;
+      link.partial = [];
+      link.partialLen = 0;
+    }
+    link.nextSeq = (pg.sequence + 1) >>> 0;
+    link.audioPages++;
+    const continued = (pg.flags & FLAG_CONTINUED) !== 0;
+    let dropFirst = false;
+    if (continued && link.partial.length === 0) {
+      // The start of this packet was lost.
+      dropFirst = true;
+      if (!lostBefore) this.stats.packetsLost++;
+    } else if (!continued && link.partial.length > 0) {
+      this.stats.packetsLost++;
+      link.partial = [];
+      link.partialLen = 0;
+    }
+    /** @type {(Uint8Array | null)[]} null: a packet lost (its start was on a lost page) */
+    const packets = [];
+    let o = 0;
+    let segStart = 0;
+    for (let i = 0; i < pg.lacing.length; i++) {
+      o += pg.lacing[i];
+      if (pg.lacing[i] < 255) {
+        if (dropFirst) {
+          dropFirst = false;
+          link.partial = [];
+          link.partialLen = 0;
+          packets.push(null);
+        } else {
+          packets.push(link.finish(pg.body.subarray(segStart, o)));
+        }
+        segStart = o;
+      }
+    }
+    if (segStart < o || (pg.lacing.length > 0 && pg.lacing[pg.lacing.length - 1] === 255)) {
+      if (!dropFirst && !link.add(pg.body.subarray(segStart, o))) this.stats.packetsLost++;
+    }
+    const eos = (pg.flags & FLAG_EOS) !== 0;
+    let first = 0;
+    if (link.needTags) {
+      while (first < packets.length && packets[first] === null) first++;
+      if (first < packets.length) {
+        const p = /** @type {Uint8Array} */ (packets[first]);
+        if (hasMagic(p, MAGIC_TAGS)) {
+          try {
+            this.tags = parseOpusTags(p);
+          } catch {
+            this.tags = null;
+          }
+          first++;
+        }
+        // (no OpusTags: it was lost; the packet is audio)
+        this.headersDone(out);
+      } else {
+        // Nothing finished on this page.
+        if (eos) link.ended = true;
+        return;
+      }
+    }
+    if (first < packets.length) this.audio(packets, first, pg.granule, lostBefore, eos, out);
+    if (eos) link.ended = true;
+  }
+
+  /**
+   * A BOS page with an OpusHead: start a new link.
+   * @param {OggPage} pg
+   */
+  startLink(pg) {
+    this.link = null;
+    this.head = null;
+    this.tags = null;
+    this.serial = null;
+    // OpusHead must be alone on its page.
+    if (pg.lacing.length === 0 || pg.lacing[pg.lacing.length - 1] === 255) {
+      this.stats.pagesIgnored++;
+      return;
+    }
+    let nPackets = 0;
+    for (let i = 0; i < pg.lacing.length; i++) if (pg.lacing[i] < 255) nPackets++;
+    let head;
+    let decoder;
+    try {
+      if (nPackets !== 1) throw new OggOpusError('OpusHead must be alone on the first page');
+      head = parseOpusHead(pg.body);
+      decoder = new OpusMultistreamDecoder({ channels: head.channels, streams: head.streams, coupled: head.coupled, mapping: head.mapping });
+      decoder.setGain(head.outputGain);
+    } catch {
+      this.stats.pagesIgnored++;
+      return;
+    }
+    this.head = head;
+    this.serial = pg.serial;
+    this.link = new LiveLink(pg.serial, (pg.sequence + 1) >>> 0, head, decoder);
+  }
+
+  /**
+   * The headers of the current link are read: tell the caller.
+   * @param {(LiveLinkEvent | LiveAudioEvent)[]} out
+   */
+  headersDone(out) {
+    const link = /** @type {LiveLink} */ (this.link);
+    link.needTags = false;
+    link.maxPacket = MAX_PACKET_PER_STREAM * link.head.streams;
+    link.index = this.links++;
+    out.push({ type: 'link', link: link.index, serial: link.serial, head: link.head, tags: this.tags });
+  }
+
+  /**
+   * Decode the audio packets finished on one page (null: lost), conceal
+   * what is missing, trim and output.
+   * @param {(Uint8Array | null)[]} packets
+   * @param {number} first
+   * @param {number} granule
+   * @param {boolean} lostBefore pages were lost just before this one
+   * @param {boolean} eos
+   * @param {(LiveLinkEvent | LiveAudioEvent)[]} out
+   */
+  audio(packets, first, granule, lostBefore, eos, out) {
+    const link = /** @type {LiveLink} */ (this.link);
+    const h = link.head;
+    const C = h.channels;
+    // The durations the packets announce (0: unknown).
+    const durs = link.durs;
+    durs.length = 0;
+    let known = 0;
+    let unknown = 0;
+    for (let k = first; k < packets.length; k++) {
+      const p = packets[k];
+      let n = 0;
+      if (p !== null && p.length > 0) {
+        n = getNbSamples(p, p.length, 48000);
+        if (!(n > 0 && n <= MAX_FRAME)) n = 0;
+      }
+      if (n === 0) unknown++;
+      durs.push(n);
+      known += n;
+    }
+    /** @type {Float32Array[]} decoded pieces, interleaved */
+    const pieces = [];
+    let concealed = 0;
+    let lead = 0; // samples to conceal before the page's first packet
+    let trim = 0; // samples to drop at the start (overlap with what was output)
+    if (granule !== NO_GRANULE) {
+      if (link.pcmStart < 0 && lostBefore) {
+        // The first audio pages were lost: the stream is taken to start at
+        // granule position 0, and what is missing before this page is
+        // concealed.
+        link.pcmStart = 0;
+        link.prevGp = 0;
+        link.discard = h.preSkip;
+        lead = Math.max(0, granule - known);
+      } else if (link.pcmStart < 0) {
+        // The first page with a finished packet sets the start offset.
+        link.pcmStart = Math.max(0, granule - known);
+        link.prevGp = link.pcmStart;
+        link.discard = h.preSkip;
+      } else {
+        const gap = granule - known - link.prevGp;
+        if (gap > 0) {
+          if (lostBefore || unknown > 0) lead = gap;
+        } else if (gap < 0 && !eos) {
+          // Overlap with what was output (a bad granule position): drop it.
+          trim = Math.min(-gap, known);
+        }
+      }
+    } else if (link.pcmStart < 0) {
+      link.pcmStart = 0;
+      link.prevGp = 0;
+      link.discard = h.preSkip;
+    }
+    // Lost packets of unknown length share the lead with the gap before the page.
+    if (lead > 0) concealed += this.conceal(lead, pieces);
+    for (let k = first; k < packets.length; k++) {
+      const p = packets[k];
+      const n = durs[k - first];
+      if (p === null || n === 0) {
+        if (p !== null) this.stats.packetsLost++;
+        continue;
+      }
+      const got = link.decoder.decodeFloat(p, p.length, link.pcm, MAX_FRAME, 0);
+      if (got < 0) {
+        this.stats.packetsLost++;
+        concealed += this.conceal(n, pieces);
+      } else {
+        pieces.push(link.pcm.slice(0, got * C));
+      }
+    }
+    let total = 0;
+    for (const q of pieces) total += q.length / C;
+    let keep = total;
+    if (granule !== NO_GRANULE) {
+      // End trimming on the last page.
+      if (eos && granule - link.prevGp < keep) keep = Math.max(0, granule - link.prevGp);
+      link.prevGp = Math.max(link.prevGp, granule);
+    } else {
+      link.prevGp += total;
+    }
+    // Drop the overlap and the pre-skip, then emit what is kept.
+    trim = Math.min(trim, keep);
+    const pre = Math.min(link.discard, keep - trim);
+    link.discard -= pre;
+    let skip = trim + pre;
+    const n = keep - skip;
+    if (n <= 0) return;
+    /** @type {Float32Array[]} */
+    const block = [];
+    for (let c = 0; c < C; c++) block.push(new Float32Array(n));
+    let w = 0;
+    let left = keep;
+    for (const d of pieces) {
+      const len = Math.min(d.length / C, left);
+      left -= len;
+      let i = 0;
+      if (skip > 0) {
+        i = Math.min(skip, len);
+        skip -= i;
+      }
+      for (; i < len; i++, w++) for (let c = 0; c < C; c++) block[c][w] = d[i * C + c];
+    }
+    this.samples += n;
+    out.push({ type: 'audio', link: link.index, pcm: block, concealed: Math.min(concealed, n) });
+  }
+
+  /**
+   * Conceal n samples per channel (at most MAX_CONCEAL; the rest is skipped).
+   * @param {number} n
+   * @param {Float32Array[]} pieces
+   * @returns {number} samples made
+   */
+  conceal(n, pieces) {
+    const link = /** @type {LiveLink} */ (this.link);
+    const C = link.head.channels;
+    let todo = Math.min(n, MAX_CONCEAL);
+    this.stats.samplesSkipped += n - todo;
+    let made = 0;
+    while (todo > 0) {
+      // Whole 2.5 ms steps (the last one cut to what is wanted).
+      const step = Math.min(MAX_FRAME, Math.ceil(todo / 120) * 120);
+      const got = link.decoder.decodeFloat(null, 0, link.pcm, step, 0);
+      if (got <= 0) break;
+      const use = Math.min(got, todo);
+      pieces.push(link.pcm.slice(0, use * C));
+      todo -= use;
+      made += use;
+    }
+    this.stats.samplesConcealed += made;
+    return made;
+  }
+}
+
+/** One link of a live stream. */
+class LiveLink {
+  /**
+   * @param {number} serial
+   * @param {number} nextSeq
+   * @param {OpusHead} head
+   * @param {OpusMultistreamDecoder} decoder
+   */
+  constructor(serial, nextSeq, head, decoder) {
+    this.serial = serial;
+    this.nextSeq = nextSeq;
+    this.head = head;
+    this.decoder = decoder;
+    this.index = -1;
+    this.needTags = true;
+    this.ended = false;
+    this.audioPages = 0;
+    /** @type {Uint8Array[]} */
+    this.partial = [];
+    this.partialLen = 0;
+    this.maxPacket = MAX_TAGS;
+    this.pcmStart = -1;
+    this.prevGp = 0;
+    this.discard = 0;
+    this.pcm = new Float32Array(MAX_FRAME * head.channels);
+    /** @type {number[]} */
+    this.durs = [];
+    this.tooLarge = false;
+  }
+
+  /**
+   * Add a packet part that continues on the next page.
+   * @param {Uint8Array} part
+   * @returns {boolean} false if the packet grew too large (dropped)
+   */
+  add(part) {
+    if (this.partialLen + part.length > this.maxPacket) {
+      this.partial = [];
+      this.partialLen = 0;
+      this.tooLarge = true;
+      return false;
+    }
+    this.partialLen += part.length;
+    this.partial.push(part.slice());
+    return true;
+  }
+
+  /**
+   * The last part of a packet: the whole packet, or null if it was too large.
+   * @param {Uint8Array} part
+   */
+  finish(part) {
+    if (this.tooLarge) {
+      this.tooLarge = false;
+      return null;
+    }
+    if (this.partial.length === 0) return part.length > this.maxPacket ? null : part;
+    const len = this.partialLen + part.length;
+    if (len > this.maxPacket) {
+      this.partial = [];
+      this.partialLen = 0;
+      return null;
+    }
+    const p = new Uint8Array(len);
+    let o = 0;
+    for (const q of this.partial) {
+      p.set(q, o);
+      o += q.length;
+    }
+    p.set(part, o);
+    this.partial = [];
+    this.partialLen = 0;
+    return p;
+  }
+}
+
+/**
+ * The size a page header at b[off] claims (at least the header), for resync.
+ * @param {Uint8Array} b @param {number} off @param {number} end
+ */
+function claimedSize(b, off, end) {
+  if (end - off < HEADER_SIZE) return end - off;
+  const nseg = b[off + 26];
+  if (end - off < HEADER_SIZE + nseg) return end - off;
+  let len = HEADER_SIZE + nseg;
+  for (let i = 0; i < nseg; i++) len += b[off + HEADER_SIZE + i];
+  return Math.min(len, end - off);
+}
+
 // --- writer -----------------------------------------------------------------------
 
 /** Most audio on one page (samples at 48 kHz): libopusenc's default page delay, 1 s. */
 const MAX_PAGE_SAMPLES = 48000;
 
 /**
- * The streaming Ogg Opus writer (CELT-only encoder, 48 kHz input).
+ * The streaming Ogg Opus writer (48 kHz input; the CELT-only encoder unless
+ * another mode is asked for).
  */
 export class OggOpusWriter {
   /**
@@ -665,8 +1225,9 @@ export class OggOpusWriter {
    * @param {number} [opts.sampleRate] the input rate: 48000 only
    * @param {0 | 1 | 255} [opts.family] channel mapping family (default 0 for 1 or 2 channels, else 1)
    * @param {number | 'auto' | 'max'} [opts.bitrate] total, bit/s (default 'auto')
-   * @param {number} [opts.frameMs] 2.5, 5, 10 or 20 (default 20)
+   * @param {number} [opts.frameMs] 2.5, 5, 10 or 20; also 40 and 60 in modes other than 'celt' (default 20)
    * @param {boolean | 'constrained'} [opts.vbr] (default 'constrained')
+   * @param {'auto' | 'silk' | 'hybrid' | 'celt'} [opts.mode] the encoder mode, as for OpusEncoder (default 'celt')
    * @param {Partial<OpusTags>} [opts.tags] vendor (default "operarius.js") and "NAME=value" comments
    * @param {number} [opts.serial] the logical stream's serial number (default random)
    */
@@ -676,7 +1237,8 @@ export class OggOpusWriter {
     const sampleRate = opts.sampleRate === undefined ? 48000 : opts.sampleRate;
     if (sampleRate !== 48000) throw new RangeError('sampleRate must be 48000 (no resampler)');
     const family = opts.family === undefined ? (channels <= 2 ? 0 : 1) : opts.family;
-    this.enc = new OpusMultistreamEncoder({ channels, family, bitrate: opts.bitrate, frameMs: opts.frameMs, vbr: opts.vbr });
+    const mode = opts.mode === undefined ? 'celt' : opts.mode;
+    this.enc = new OpusMultistreamEncoder({ channels, family, bitrate: opts.bitrate, frameMs: opts.frameMs, vbr: opts.vbr, mode });
     const tags = opts.tags ?? {};
     const vendor = tags.vendor ?? 'operarius.js';
     const comments = tags.comments ?? [];
@@ -894,6 +1456,7 @@ export const OggOpus = Object.freeze({
   decode: decodeOggOpus,
   encode: encodeOggOpus,
   Reader: OggOpusReader,
+  LiveReader: OggOpusLiveReader,
   Writer: OggOpusWriter,
 });
 

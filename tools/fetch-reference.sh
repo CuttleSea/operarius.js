@@ -8,12 +8,14 @@
 #   * the comparison drivers (tools/drivers/*.c) linked against that libopus:
 #     drivers/ecdrv (range coder), drivers/pktdrv (packet layer),
 #     drivers/celttables (CELT tables), drivers/celtdrv (CELT decoder),
-#     drivers/silktables (SILK tables), drivers/opusdrv (the whole decoder),
-#     drivers/encdrv (the encoder, CELT-only) and drivers/msdrv (the
-#     multistream decoder and surround encoder)
+#     drivers/silktables and drivers/silkenctables (SILK tables),
+#     drivers/opusdrv (the whole decoder), drivers/encdrv (the encoder,
+#     CELT-only), drivers/enc51drv (the encoder, SILK, hybrid and CELT) and
+#     drivers/msdrv (the multistream decoder and encoder)
 #   * libogg, opusfile, libopusenc and opus-tools (opusenc, opusdec,
 #     opusinfo) built against that libopus into deps/, and drivers/oggdrv
-#     (opusfile's reading of a file), for the Ogg Opus gate
+#     and drivers/ogglivedrv (opusfile's reading of a file, and of an
+#     unseekable stream), for the Ogg Opus gates
 #
 # Usage: tools/fetch-reference.sh [reference-dir]
 #   reference-dir defaults to $OPERARIUS_REF, else ./reference (git-ignored).
@@ -132,12 +134,12 @@ echo "ok           libopus $OPUS_VERSION built: $ref/build/{opus_demo,opus_compa
 # tools/gen-silk-tables.mjs, tools/opus-reference.mjs and tools/encoder-reference.mjs.
 mkdir -p "$ref/drivers"
 cc=${CC:-cc}
-for d in ecdrv pktdrv celttables celtdrv silktables opusdrv encdrv; do
+for d in ecdrv pktdrv celttables celtdrv silktables silkenctables opusdrv encdrv enc51drv; do
   "$cc" -O2 -DHAVE_CONFIG_H -I"$ref/build" -I"$srcdir/include" -I"$srcdir/celt" -I"$srcdir/silk" -I"$srcdir/src" -I"$srcdir" \
     -o "$ref/drivers/$d" "$here/drivers/$d.c" "$ref/build/.libs/libopus.a" -lm \
     || fail "building drivers/$d failed"
 done
-echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv,celttables,celtdrv,silktables,opusdrv,encdrv}"
+echo "ok           drivers built: $ref/drivers/{ecdrv,pktdrv,celttables,celtdrv,silktables,silkenctables,opusdrv,encdrv,enc51drv}"
 # msdrv compiles libopus's opus_multistream_encoder.c into itself (analysis off).
 "$cc" -O2 -DHAVE_CONFIG_H -I"$ref/build" -I"$srcdir/include" -I"$srcdir/celt" -I"$srcdir/silk" -I"$srcdir/src" -I"$srcdir" \
   -o "$ref/drivers/msdrv" "$here/drivers/msdrv.c" "$ref/build/.libs/libopus.a" -lm \
@@ -181,7 +183,9 @@ if [ ! -x "$deps/bin/opusenc" ] || [ "$(cat "$deps/.version" 2>/dev/null)" != "$
   echo "$stamp" > "$deps/.version"
 fi
 for t in opusenc opusdec opusinfo; do [ -x "$deps/bin/$t" ] || fail "$t was not built"; done
-"$cc" -O2 -I"$deps/include/opus" -I"$deps/include" -o "$ref/drivers/oggdrv" "$here/drivers/oggdrv.c" \
-  "$deps/lib/libopusfile.a" "$deps/lib/libogg.a" "$deps/lib/libopus.a" -lm \
-  || fail "building drivers/oggdrv failed"
-echo "ok           Ogg Opus reference built: $deps/bin/{opusenc,opusdec,opusinfo}, $ref/drivers/oggdrv"
+for d in oggdrv ogglivedrv; do
+  "$cc" -O2 -I"$deps/include/opus" -I"$deps/include" -o "$ref/drivers/$d" "$here/drivers/$d.c" \
+    "$deps/lib/libopusfile.a" "$deps/lib/libogg.a" "$deps/lib/libopus.a" -lm \
+    || fail "building drivers/$d failed"
+done
+echo "ok           Ogg Opus reference built: $deps/bin/{opusenc,opusdec,opusinfo}, $ref/drivers/{oggdrv,ogglivedrv}"

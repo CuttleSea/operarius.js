@@ -137,6 +137,17 @@ export class Resampler {
       return -1;
     }
     this.inputDelay = DELAY_MATRIX_DEC[rateID(fsHzIn)][rateID(fsHzOut)];
+    return this.initAny(fsHzIn, fsHzOut);
+  }
+
+  /**
+   * The rate-independent part of silk_resampler_init (the state is clear
+   * and the pair checked by the caller).
+   * @param {number} fsHzIn
+   * @param {number} fsHzOut
+   * @returns {number} 0, or -1 for an unsupported ratio
+   */
+  initAny(fsHzIn, fsHzOut) {
     this.fsInKHz = (fsHzIn / 1000) | 0;
     this.fsOutKHz = (fsHzOut / 1000) | 0;
     // Number of samples processed per batch

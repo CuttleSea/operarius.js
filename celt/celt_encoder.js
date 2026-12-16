@@ -61,7 +61,7 @@ import {
   QuantEncScratch, SpreadState, computeBandEnergies, hysteresisDecision, normaliseBands, quantAllBandsEnc,
   spreadingDecision,
 } from './bands_enc.js';
-import { SPREAD_NONE, SPREAD_NORMAL } from './vq.js';
+import { SPREAD_AGGRESSIVE, SPREAD_NONE, SPREAD_NORMAL } from './vq.js';
 import { mdctForward } from './mdct.js';
 import { PitchScratch, celtInnerProd, pitchDownsample, pitchSearch, removeDoubling } from './pitch.js';
 import { celtExp2, celtLog2, celtMaxabs16 } from './mathops.js';
@@ -195,6 +195,10 @@ export class CeltEncoder {
     /** OPUS_SET_ENERGY_MASK: the surround masking (21 values per channel), or null. */
     this.energyMask = /** @type {Float32Array | null} */ (null);
     this.surroundDynalloc = new Float32Array(NB_EBANDS);
+    /** CELT_SET_SILK_INFO: the SILK layer's signal type and quantisation offset (hybrid mode). */
+    this.silkInfo = { signalType: 0, offset: 0 };
+    /** The range coder of a frame coded on its own (celt_encode_with_ec with enc NULL). */
+    this.ownEc = new EcEnc(new Uint8Array(0), 0);
 
     // State cleared on a reset.
     this.rng = 0;
@@ -293,6 +297,10 @@ export class CeltEncoder {
     this.oldLogE.fill(-28);
     this.oldLogE2.fill(-28);
     this.energyError.fill(0);
+    // OPUS_RESET_STATE clears these too (they lie after ENCODER_RESET_START).
+    this.silkInfo.signalType = 0;
+    this.silkInfo.offset = 0;
+    this.energyMask = null;
   }
 
   /**
@@ -1064,14 +1072,23 @@ export class CeltEncoder {
 
   /**
    * celt_encode_with_ec: encode one frame into the range coder enc (the
-   * Opus layer has written nothing before it in CELT-only mode).
+   * Opus layer may have written the SILK layer before it), or, with enc
+   * null, into compressed on its own.
    * @param {Float32Array} pcm interleaved, frameSize * channels samples
    * @param {number} frameSize 120, 240, 480 or 960
-   * @param {EcEnc} enc
+   * @param {EcEnc | null} enc
    * @param {number} nbCompressedBytes
+   * @param {Uint8Array | null} [compressed] the output when enc is null
+   * @param {number} [pcmOff] offset of the frame in pcm
    * @returns {number} the bytes used, or a negative error
    */
-  encodeWithEc(pcm, frameSize, enc, nbCompressedBytes) {
+  encodeWithEc(pcm, frameSize, enc, nbCompressedBytes, compressed = null, pcmOff = 0) {
+    if (pcmOff !== 0) {
+      const n = frameSize * this.channels;
+      if (this.pcmTmp === undefined || this.pcmTmp.length < n) this.pcmTmp = new Float32Array(n);
+      this.pcmTmp.set(pcm.subarray(pcmOff, pcmOff + n));
+      pcm = this.pcmTmp;
+    }
     const CC = this.channels;
     const C = this.streamChannels;
     const start = this.start;
@@ -1106,9 +1123,17 @@ export class CeltEncoder {
     const oldLogE = this.oldLogE;
     const oldLogE2 = this.oldLogE2;
     const energyError = this.energyError;
-    const tell0Frac = enc.tellFrac();
-    let tell = enc.tell();
-    const nbFilledBytes = (tell + 4) >> 3;
+    let tell0Frac;
+    let tell;
+    let nbFilledBytes;
+    if (enc === null) {
+      tell0Frac = tell = 1;
+      nbFilledBytes = 0;
+    } else {
+      tell0Frac = enc.tellFrac();
+      tell = enc.tell();
+      nbFilledBytes = (tell + 4) >> 3;
+    }
     // Can't produce more than 1275 output bytes for the main payload.
     nbCompressedBytes = Math.min(nbCompressedBytes, packetSizeCap);
     let vbrRate;
@@ -1122,13 +1147,17 @@ export class CeltEncoder {
       if (tell > 1) tmp += tell * MODE.Fs;
       if (this.bitrate !== CELT_BITRATE_MAX) {
         nbCompressedBytes = Math.max(2, Math.min(nbCompressedBytes, Math.trunc((tmp + 4 * MODE.Fs) / (8 * MODE.Fs))));
-        enc.shrink(nbCompressedBytes);
+        if (enc !== null) enc.shrink(nbCompressedBytes);
       }
       effectiveBytes = nbCompressedBytes - nbFilledBytes;
     }
     let nbAvailableBytes = nbCompressedBytes - nbFilledBytes;
     let equivRate = ((nbCompressedBytes * 8 * 50) << (3 - LM)) - (40 * C + 20) * ((400 >> LM) - 50);
     if (this.bitrate !== CELT_BITRATE_MAX) equivRate = Math.min(equivRate, this.bitrate - (40 * C + 20) * ((400 >> LM) - 50));
+    if (enc === null) {
+      enc = this.ownEc;
+      enc.init(/** @type {Uint8Array} */ (compressed), nbCompressedBytes);
+    }
     if (vbrRate > 0) {
       // Computes the max bit-rate allowed in VBR mode to avoid violating the
       // target rate and buffering.
@@ -1186,7 +1215,8 @@ export class CeltEncoder {
     if (this.complexity >= 1 && !this.lfe) {
       // Reduces the likelihood of energy instability on fricatives at low bitrate
       // in hybrid mode.
-      const allowWeakTransients = 0;
+      // though (small SILK quantization offset value).
+      const allowWeakTransients = hybrid && effectiveBytes < 15 && this.silkInfo.signalType !== 2 ? 1 : 0;
       isTransient = this.transientAnalysis(inp, N + OVERLAP, CC, allowWeakTransients, toneFreq, toneishness);
       tfEstimate = this.tr.tfEstimate;
       tfChan = this.tr.tfChan;
@@ -1371,11 +1401,20 @@ export class CeltEncoder {
       const lambda = Math.max(80, Math.trunc(20480 / effectiveBytes) + 2);
       tfSelect = this.tfAnalysis(effEnd, isTransient, lambda, N, LM, tfEstimate, tfChan);
       for (let i = effEnd; i < end; i++) tfRes[i] = tfRes[effEnd - 1];
+    } else if (hybrid && weakTransient) {
+      // For weak transients, we rely on the fact that improving time resolution using
+      // TF on a long window is imperfect and will not result in an energy collapse at
+      // low bitrate.
+      for (let i = 0; i < end; i++) tfRes[i] = 1;
+      tfSelect = 0;
+    } else if (hybrid && effectiveBytes < 15 && this.silkInfo.signalType !== 2) {
+      // For low bitrate hybrid, we force temporal resolution to 5 ms rather than 2.5 ms.
+      for (let i = 0; i < end; i++) tfRes[i] = 0;
+      tfSelect = isTransient;
     } else {
       for (let i = 0; i < end; i++) tfRes[i] = isTransient;
       tfSelect = 0;
     }
-    void weakTransient;
     const error = this.error;
     c = 0;
     do {
@@ -1396,6 +1435,10 @@ export class CeltEncoder {
       if (this.lfe) {
         this.spread.tapsetDecision = 0;
         this.spreadDecision = SPREAD_NORMAL;
+      } else if (hybrid) {
+        if (this.complexity === 0) this.spreadDecision = SPREAD_NONE;
+        else if (isTransient) this.spreadDecision = SPREAD_NORMAL;
+        else this.spreadDecision = SPREAD_AGGRESSIVE;
       } else if (shortBlocks || this.complexity < 3 || nbAvailableBytes < 10 * C) {
         if (this.complexity === 0) this.spreadDecision = SPREAD_NONE;
         else this.spreadDecision = SPREAD_NORMAL;
@@ -1457,17 +1500,38 @@ export class CeltEncoder {
     // result in the encoder running out of bits.
     // The margin of 2 bytes ensures that none of the bust-prevention logic
     // in the decoder will have triggered so far.
-    const minAllowed = ((tell + totalBoost + (1 << (BITRES + 3)) - 1) >> (BITRES + 3)) + 2;
-    void tell0Frac;
+    let minAllowed = ((tell + totalBoost + (1 << (BITRES + 3)) - 1) >> (BITRES + 3)) + 2;
+    // Take into account the 37 bits we need to have left in the packet to
+    // signal a redundant frame in hybrid mode. Creating a shorter packet would
+    // create an entropy coder desync.
+    if (hybrid) {
+      minAllowed = Math.max(minAllowed, (tell0Frac + (37 << BITRES) + totalBoost + (1 << (BITRES + 3)) - 1) >> (BITRES + 3));
+    }
     // Variable bitrate
     if (vbrRate > 0) {
       const lmDiff = MODE.maxLM - LM;
       // Don't attempt to use more than 510 kb/s, even for frames smaller than 20 ms.
       // The CELT allocator will just not be able to use more than that anyway.
       nbCompressedBytes = Math.min(nbCompressedBytes, packetSizeCap >> (3 - LM));
-      let baseTarget = vbrRate - ((40 * C + 20) << BITRES);
+      let baseTarget;
+      if (!hybrid) baseTarget = vbrRate - ((40 * C + 20) << BITRES);
+      else baseTarget = Math.max(0, vbrRate - ((9 * C + 4) << BITRES));
       if (this.constrainedVbr) baseTarget += this.vbrOffset >> lmDiff;
-      let target = this.computeVbr(baseTarget, LM, equivRate, C, tfEstimate, maxDepth, temporalVbr, surroundMasking);
+      let target;
+      if (!hybrid) {
+        target = this.computeVbr(baseTarget, LM, equivRate, C, tfEstimate, maxDepth, temporalVbr, surroundMasking);
+      } else {
+        target = baseTarget;
+        // Tonal frames (offset<100) need more bits than noisy (offset>100) ones.
+        if (this.silkInfo.offset < 100) target += (12 << BITRES) >> (3 - LM);
+        if (this.silkInfo.offset > 100) target -= (18 << BITRES) >> (3 - LM);
+        // Boosting bitrate on transients and vowels with significant temporal
+        // spikes.
+        target += Math.trunc(f(f(tfEstimate - f(0.25)) * (50 << BITRES)));
+        // If we have a strong transient, let's make sure it has enough bits to code
+        // the first two bands, so that it can use folding rather than noise.
+        if (tfEstimate > f(0.7)) target = Math.max(target, 50 << BITRES);
+      }
       // The current offset is removed from the target and the space used
       // so far is added
       target = target + tell;

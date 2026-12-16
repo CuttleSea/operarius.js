@@ -21,7 +21,13 @@
      channels) every stream is set to fullband and its channel count forced.
      The first line on stderr is "layout <streams> <coupled> <mapping...>".
      Writes an opus_demo bit-stream to stdout: for every packet, u32 BE
-     length, u32 BE OPUS_GET_FINAL_RANGE, then the packet. */
+     length, u32 BE OPUS_GET_FINAL_RANGE, then the packet.
+
+   msdrv enc <channels> <family> <frame_size> <bitrate|auto|max> <cbr|vbr|cvbr> <in.f32> <auto|silk|hybrid>
+     The same for operarius.js's modes 'auto', 'silk' and 'hybrid' (Stage
+     5.1): OPUS_APPLICATION_AUDIO, OPUS_SET_FORCE_MODE for 'silk' and
+     'hybrid', frame_size up to 2880, and no stream setting of our own
+     (bandwidth and channel count as libopus chooses them). */
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
@@ -104,8 +110,8 @@ static int dec(char **argv) {
   return 0;
 }
 
-static int enc(char **argv) {
-  int ch, family, frame, bitrate, err, streams, coupled;
+static int enc(char **argv, const char *mode) {
+  int ch, family, frame, bitrate, err, streams, coupled, force = OPUS_AUTO;
   unsigned char mapping[8];
   OpusMSEncoder *e;
   FILE *in;
@@ -115,21 +121,28 @@ static int enc(char **argv) {
   ch = atoi(argv[2]);
   family = atoi(argv[3]);
   frame = atoi(argv[4]);
-  if (ch < 1 || ch > 8 || (frame != 120 && frame != 240 && frame != 480 && frame != 960)) {
+  if (ch < 1 || ch > 8 || (frame != 120 && frame != 240 && frame != 480 && frame != 960 &&
+                           (!mode || (frame != 1920 && frame != 2880)))) {
     fprintf(stderr, "bad channels or frame size\n");
     return 2;
+  }
+  if (mode) {
+    if (!strcmp(mode, "silk")) force = MODE_SILK_ONLY;
+    else if (!strcmp(mode, "hybrid")) force = MODE_HYBRID;
+    else if (strcmp(mode, "auto")) { fprintf(stderr, "bad mode\n"); return 2; }
   }
   if (!strcmp(argv[5], "auto")) bitrate = OPUS_AUTO;
   else if (!strcmp(argv[5], "max")) bitrate = OPUS_BITRATE_MAX;
   else bitrate = atoi(argv[5]);
   e = opus_multistream_surround_encoder_create(48000, ch, family, &streams, &coupled, mapping,
-                                               OPUS_APPLICATION_RESTRICTED_CELT, &err);
+                                               mode ? OPUS_APPLICATION_AUDIO : OPUS_APPLICATION_RESTRICTED_CELT, &err);
   if (err != OPUS_OK) { fprintf(stderr, "encoder: %d\n", err); return 2; }
   fprintf(stderr, "layout %d %d", streams, coupled);
   for (int i = 0; i < ch; i++) fprintf(stderr, " %d", mapping[i]);
   fprintf(stderr, "\n");
   if (opus_multistream_encoder_ctl(e, OPUS_SET_COMPLEXITY(10)) != OPUS_OK ||
-      opus_multistream_encoder_ctl(e, OPUS_SET_BITRATE(bitrate)) != OPUS_OK) {
+      opus_multistream_encoder_ctl(e, OPUS_SET_BITRATE(bitrate)) != OPUS_OK ||
+      opus_multistream_encoder_ctl(e, OPUS_SET_FORCE_MODE(force)) != OPUS_OK) {
     fprintf(stderr, "bad setting\n");
     return 2;
   }
@@ -138,7 +151,7 @@ static int enc(char **argv) {
   else if (!strcmp(argv[6], "cvbr")) err = opus_multistream_encoder_ctl(e, OPUS_SET_VBR_CONSTRAINT(1));
   else err = OPUS_BAD_ARG;
   if (err != OPUS_OK) { fprintf(stderr, "bad mode\n"); return 2; }
-  if (!(family == 1 && ch > 2)) {
+  if (!mode && !(family == 1 && ch > 2)) {
     for (int s = 0; s < streams; s++) {
       OpusEncoder *se;
       if (opus_multistream_encoder_ctl(e, OPUS_MULTISTREAM_GET_ENCODER_STATE(s, &se)) != OPUS_OK ||
@@ -172,8 +185,9 @@ static int enc(char **argv) {
 
 int main(int argc, char **argv) {
   if (argc == 7 && !strcmp(argv[1], "dec")) return dec(argv);
-  if (argc == 8 && !strcmp(argv[1], "enc")) return enc(argv);
+  if (argc == 8 && !strcmp(argv[1], "enc")) return enc(argv, NULL);
+  if (argc == 9 && !strcmp(argv[1], "enc")) return enc(argv, argv[8]);
   fprintf(stderr, "usage: msdrv dec <channels> <streams> <coupled> <mapping,...> <file.bit>\n"
-                    "       msdrv enc <channels> <family> <frame_size> <bitrate|auto|max> <cbr|vbr|cvbr> <in.f32>\n");
+                    "       msdrv enc <channels> <family> <frame_size> <bitrate|auto|max> <cbr|vbr|cvbr> <in.f32> [auto|silk|hybrid]\n");
   return 2;
 }

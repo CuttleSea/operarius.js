@@ -53,7 +53,7 @@ import { OpusEncoder } from './encoder.js';
 import {
   OPUS_BAD_ARG, OPUS_BANDWIDTH_FULLBAND, OPUS_BANDWIDTH_NARROWBAND, OPUS_BANDWIDTH_SUPERWIDEBAND,
   OPUS_BANDWIDTH_WIDEBAND, OPUS_BUFFER_TOO_SMALL, OPUS_INTERNAL_ERROR, OPUS_INVALID_PACKET, OPUS_OK, ParsedPacket,
-  Repacketizer, getNbSamples, parseImpl,
+  MODE_CELT_ONLY, Repacketizer, getNbSamples, parseImpl,
 } from './packet.js';
 import { bitrateToBits, bitsToBitrate, preemphasis } from './celt/celt_encoder.js';
 import { computeBandEnergies } from './celt/bands_enc.js';
@@ -324,7 +324,7 @@ function logSum(a, b) {
 }
 
 /**
- * The multistream encoder (CELT-only streams).
+ * The multistream encoder.
  */
 export class OpusMultistreamEncoder {
   /**
@@ -340,8 +340,10 @@ export class OpusMultistreamEncoder {
    * @param {number} [opts.coupled]
    * @param {ArrayLike<number>} [opts.mapping]
    * @param {number | 'auto' | 'max'} [opts.bitrate] total, bit/s (default 'auto'); clamped to [500, 750000] per channel
-   * @param {number} [opts.frameMs] 2.5, 5, 10 or 20 (default 20)
+   * @param {number} [opts.frameMs] 2.5, 5, 10, 20, 40 or 60; 40 and 60 not with mode 'celt' (default 20)
    * @param {boolean | 'constrained'} [opts.vbr] as for OpusEncoder (default 'constrained')
+   * @param {'auto' | 'silk' | 'hybrid' | 'celt'} [opts.mode] as for OpusEncoder (default 'auto'); the
+   *   coupled streams of the surround encoder are always stereo CELT, as in libopus
    */
   constructor(opts) {
     if (opts === null || typeof opts !== 'object') throw new TypeError('options must be an object');
@@ -409,12 +411,14 @@ export class OpusMultistreamEncoder {
     /** @type {OpusEncoder[]} */
     this.encoders = [];
     for (let s = 0; s < streams; s++) {
-      const e = new OpusEncoder({ channels: s < coupled ? 2 : 1, frameMs, vbr: opts.vbr });
+      const e = new OpusEncoder({ channels: s < coupled ? 2 : 1, frameMs, vbr: opts.vbr, mode: opts.mode });
       if (s === lfeStream) e.lfe = 1;
       this.encoders.push(e);
     }
     /** @readonly samples per channel per packet */
     this.frameSize = this.encoders[0].frameSize;
+    /** @readonly 1 for mode 'celt' (libopus's restricted CELT application) */
+    this.restrictedCelt = this.encoders[0].restrictedCelt;
     /** @readonly samples of encoder delay */
     this.lookahead = this.encoders[0].lookahead;
     this.useVbr = this.encoders[0].useVbr;
@@ -434,6 +438,7 @@ export class OpusMultistreamEncoder {
     this.anIn = new Float32Array(n + OVERLAP);
     this.anFreq = new Float32Array(n);
     this.anE = new Float32Array(NB_BANDS);
+    this.anTmpE = new Float32Array(NB_BANDS);
     this.anLogE = new Float32Array(NB_BANDS);
     this.maskLogE = new Float32Array(3 * NB_BANDS);
     this.pos = channelPos(channels);
@@ -499,10 +504,17 @@ export class OpusMultistreamEncoder {
           this.preemphMem[c] = 0;
         }
       }
-      // One MDCT of the whole frame (nb_frames = 1): bandE = max(0, energies)
-      mdctForward(inp, 0, freq, 0, WINDOW, OVERLAP, MODE.maxLM - LM, 1);
-      computeBandEnergies(freq, bandE, NB_BANDS, 1, LM);
-      for (let i = 0; i < NB_BANDS; i++) bandE[i] = 0 > bandE[i] ? 0 : bandE[i];
+      // One MDCT per 20 ms (or shorter) frame; if we have multiple frames,
+      // take the max energy.
+      const freqSize = MODE.shortMdctSize << LM;
+      const nbFrames = frameSize / freqSize;
+      bandE.fill(0);
+      const tmpE = this.anTmpE;
+      for (let frame = 0; frame < nbFrames; frame++) {
+        mdctForward(inp, freqSize * frame, freq, 0, WINDOW, OVERLAP, MODE.maxLM - LM, 1);
+        computeBandEnergies(freq, tmpE, NB_BANDS, 1, LM);
+        for (let i = 0; i < NB_BANDS; i++) bandE[i] = bandE[i] > tmpE[i] ? bandE[i] : tmpE[i];
+      }
       amp2Log2(NB_BANDS, NB_BANDS, bandE, logE, 1);
       const o = NB_BANDS * c;
       for (let i = 0; i < NB_BANDS; i++) bandLogE[o + i] = logE[i];
@@ -644,8 +656,12 @@ export class OpusMultistreamEncoder {
         else if (equivRate > 7000 * C) enc.userBandwidth = OPUS_BANDWIDTH_SUPERWIDEBAND;
         else if (equivRate > 5000 * C) enc.userBandwidth = OPUS_BANDWIDTH_WIDEBAND;
         else enc.userBandwidth = OPUS_BANDWIDTH_NARROWBAND;
-        // To preserve the spatial image, coupled streams are always stereo
-        // CELT (the streams here always are).
+        // To preserve the spatial image, force stereo CELT on coupled streams
+        // (in mode 'celt' they always are).
+        if (s < this.coupled && !this.restrictedCelt) {
+          enc.userForcedMode = MODE_CELT_ONLY;
+          enc.forceChannels = 2;
+        }
       }
     }
     const buf = this.buf;

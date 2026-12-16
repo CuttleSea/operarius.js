@@ -250,7 +250,7 @@ export function toChannels(st, ch) {
  * @returns {Rec[]}
  */
 export function jsEncode(pcm, ch, fs, bitrate, mode, stats) {
-  const enc = new OpusEncoder({ channels: ch, frameMs: (fs * 1000) / FS, bitrate, vbr: vbrOpt(mode) });
+  const enc = new OpusEncoder({ channels: ch, frameMs: (fs * 1000) / FS, bitrate, vbr: vbrOpt(mode), mode: 'celt' });
   const chans = Array.from({ length: ch }, () => new Float32Array(fs));
   const n = Math.floor(pcm.length / ch / fs);
   /** @type {Rec[]} */
@@ -532,9 +532,10 @@ function fft(re, im) {
  * @param {Float32Array} dec decoded, interleaved
  * @param {number} ch
  * @param {string} tmp
+ * @param {number} [delay] the encoder's delay (samples)
  */
-export function measure(ref, dec, ch, tmp) {
-  const n = Math.min(ref.length / ch, dec.length / ch - DELAY);
+export function measure(ref, dec, ch, tmp, delay = DELAY) {
+  const n = Math.min(ref.length / ch, dec.length / ch - delay);
   let sx = 0;
   let se = 0;
   // segmental SNR: 20 ms segments, clamped to [-10, 35] dB
@@ -547,7 +548,7 @@ export function measure(ref, dec, ch, tmp) {
     for (let i = s; i < s + SEG; i++) {
       for (let c = 0; c < ch; c++) {
         const x = ref[i * ch + c];
-        const e = x - dec[(i + DELAY) * ch + c];
+        const e = x - dec[(i + delay) * ch + c];
         ex += x * x;
         ee += e * e;
       }
@@ -573,7 +574,7 @@ export function measure(ref, dec, ch, tmp) {
         const x = ref[(s + i) * ch + c];
         ex += x * x;
         re1[i] = x * HANN[i];
-        re2[i] = dec[(s + i + DELAY) * ch + c] * HANN[i];
+        re2[i] = dec[(s + i + delay) * ch + c] * HANN[i];
       }
       if (ex / FFT_N < 1e-6) continue;
       im1.fill(0);
@@ -602,7 +603,7 @@ export function measure(ref, dec, ch, tmp) {
     const a = join(tmp, 'q-ref.pcm');
     const b = join(tmp, 'q-dec.pcm');
     writeFileSync(a, w((i, c) => ref[i * ch + c]));
-    writeFileSync(b, w((i, c) => dec[(i + DELAY) * ch + c]));
+    writeFileSync(b, w((i, c) => dec[(i + delay) * ch + c]));
     const r = spawnSync(compareBin, ['-s', a, b], { encoding: 'utf8' });
     const log = (r.stdout || '') + (r.stderr || '');
     const q = /quality metric: *([-0-9.]+) *%/.exec(log);

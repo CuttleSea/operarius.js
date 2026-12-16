@@ -312,7 +312,7 @@ const vbrOpt = (m) => (m === 'cbr' ? false : m === 'vbr' ? true : 'constrained')
  */
 export function jsMsEncode(chans, family, fs, bitrate, mode) {
   const ch = chans.length;
-  const enc = new OpusMultistreamEncoder({ channels: ch, family: /** @type {0 | 1 | 255} */ (family), frameMs: (fs * 1000) / FS, bitrate, vbr: vbrOpt(mode) });
+  const enc = new OpusMultistreamEncoder({ channels: ch, family: /** @type {0 | 1 | 255} */ (family), frameMs: (fs * 1000) / FS, bitrate, vbr: vbrOpt(mode), mode: 'celt' });
   const frame = Array.from({ length: ch }, () => new Float32Array(fs));
   const recs = [];
   for (let k = 0; (k + 1) * fs <= chans[0].length; k++) {

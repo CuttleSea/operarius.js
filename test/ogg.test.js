@@ -168,7 +168,7 @@ test('multistream: layouts checked; encoder/decoder round trip 1-8 channels', ()
   }
   // 255 channels with silent channels decode
   const mapping = Array.from({ length: 255 }, (_, i) => (i < 3 ? i : 255));
-  const enc = new OpusMultistreamEncoder({ channels: 3, streams: 3, coupled: 0, mapping: [0, 1, 2] });
+  const enc = new OpusMultistreamEncoder({ channels: 3, streams: 3, coupled: 0, mapping: [0, 1, 2], mode: 'celt' });
   const pkt = enc.encode(multichannel(3, 960, 9));
   const dec = new OpusMultistreamDecoder({ channels: 255, streams: 3, coupled: 0, mapping });
   const pcm = new Float32Array(960 * 255);
