@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
 // Range coder (core/) tests. The fixture test and the unit tests always run;
 // the libopus comparison needs the reference drivers
 // ($OPERARIUS_REF/drivers/ecdrv) and skips without them.

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
 // The harness's packet-framing parser (tools/opus-bitstream.mjs) against
 // hand-built packets for each RFC 6716 §3 framing code and rule R1–R7.
 // Needs no reference material.

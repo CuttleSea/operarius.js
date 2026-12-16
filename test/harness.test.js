@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
 // Reference harness checks. They need the libopus reference built by
 // tools/fetch-reference.sh (in $OPERARIUS_REF, default ./reference) and
 // SKIP — never fail — when it is absent.

@@ -39,7 +39,8 @@
 //      packets run across pages, are reported: samples, concealment and
 //      opusfile's result; the JS reader must keep the clean stream's length
 //      when pages are lost and conceal exactly the packets with a byte on a
-//      lost page, and its audio must equal the clean stream's bit for bit
+//      lost page (the decoder conceals 120 ms of a gap, a 'gap' event holds
+//      the rest), and its audio must equal the clean stream's bit for bit
 //      after duplicated pages, garbage between pages and a lost comment
 //      page;
 //   6. live-hostile: mutated and random streams (Gate 5's hostile files,
@@ -295,6 +296,7 @@ export function jsLive(bytes, seed = 0) {
   const blocks = [];
   let samples = 0;
   let concealed = 0;
+  let gap = 0;
   let maxBuf = 0;
   let o = 0;
   const t0 = performance.now();
@@ -302,7 +304,12 @@ export function jsLive(bytes, seed = 0) {
     const k = seed ? Math.min(bytes.length - o, 1 + Math.floor(r.next() * 9000)) : bytes.length;
     for (const ev of rd.push(bytes.subarray(o, o + k))) {
       if (ev.type === 'link') links.push(ev);
-      else {
+      else if (ev.type === 'gap') {
+        // silence the reader leaves to the caller: zeros in the timeline
+        blocks.push(new Float32Array(ev.samples * links[links.length - 1].head.channels));
+        samples += ev.samples;
+        gap += ev.samples;
+      } else {
         blocks.push(interleave(ev.pcm));
         samples += ev.pcm[0].length;
         concealed += ev.concealed;
@@ -312,7 +319,7 @@ export function jsLive(bytes, seed = 0) {
     o += k;
   } while (o < bytes.length);
   rd.end();
-  return { links, blocks, samples, concealed, stats: rd.stats, maxBuf, ms: performance.now() - t0 };
+  return { links, blocks, samples, concealed, gap, stats: rd.stats, maxBuf, ms: performance.now() - t0 };
 }
 
 /**
@@ -945,9 +952,10 @@ async function main() {
                 const gLast = Number(new DataView(src.bytes.buffer, src.bytes.byteOffset).getBigInt64(sp[sp.length - 1][0] + 6, true));
                 want -= pmap.reduce((a, pk) => a + pk.dur, 0) - gLast;
               }
-              if (st.samplesConcealed !== want) {
+              // (concealment covers 120 ms of a gap; the rest is a 'gap' event)
+              if (st.samplesConcealed + st.samplesGap !== want) {
                 bad++;
-                fail(`live ${src.name} ${d.kind}: ${st.samplesConcealed} samples concealed, the lost packets hold ${want}`);
+                fail(`live ${src.name} ${d.kind}: ${st.samplesConcealed} samples concealed and ${st.samplesGap} in gap events, the lost packets hold ${want}`);
               }
             }
             if (d.exact && sameLive(js.blocks, cleanLive)) {

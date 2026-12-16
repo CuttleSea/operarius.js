@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
 // opus-bitstream.mjs — read/write opus_demo bit-stream files and parse Opus
 // packet framing (RFC 6716 §3). Test-harness helper only: it is not part of
 // the library and it decodes nothing beyond the TOC and frame lengths.

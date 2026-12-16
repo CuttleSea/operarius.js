@@ -36,7 +36,10 @@
 //      going backwards, huge comment lengths, a chained and a multiplexed
 //      file) fed whole and in random chunks: only OggOpusError is thrown,
 //      within a time bound, with the reader's buffers bounded; opusfile's
-//      verdict on the same files is counted for information.
+//      verdict on the same files is counted for information;
+//   5. limits: the crafted streams of tools/ogg-limits.mjs (the Stage 6.1
+//      security check's reproducers), each read in its own process: output,
+//      peak RSS and time within bounds set by the input size.
 //
 // CLI: node tools/ogg-reference.mjs [--quick] [--fail-fast] [--write-fixture]
 //   --quick: a subset (used by tools/ogg-mutations.mjs); --write-fixture:
@@ -55,6 +58,7 @@ import { OpusMultistreamDecoder, OpusMultistreamEncoder } from '../multistream.j
 import { setPvqSearchForTesting } from '../celt/vq.js';
 import { refDir } from './celt-reference.mjs';
 import { excerpts, generate, haveAudio, sse2Search } from './encoder-reference.mjs';
+import { LIMIT_CASES, checkLimitCase, runLimitCase } from './ogg-limits.mjs';
 import { prng } from './ec-reference.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1118,6 +1122,19 @@ async function main() {
       for (const k of Object.keys(EXPECT)) if (!kinds.has(k)) fail(`hostile: no ${k} file was made`);
       console.log(`== hostile: ${files} files (${kinds.size} kinds) whole and in random chunks: only OggOpusError thrown (${errors} rejected, ${files - errors} read), slowest ${slowest.toFixed(0)} ms, largest buffer ${maxBuf} bytes; verdict equal to opusfile's (opens and reads without error) on ${agree}/${checked} files run through it (for information)`);
       for (const k of disagree.keys()) console.log(`   differs from opusfile: ${k}`);
+    }
+    // 5. limits
+    {
+      let ok = 0;
+      const names = Object.keys(LIMIT_CASES).filter((n) => !quick || !LIMIT_CASES[n].heavy);
+      for (const name of names) {
+        const r = runLimitCase(name);
+        const f = checkLimitCase(r);
+        console.log(`   ${name}: ${r.bytes} B, ${(r.samples / 48000).toFixed(2)} s x ${r.channels} ch audio + ${(r.gap / 48000).toFixed(2)} s gap, ${r.ms} ms, peak RSS ${r.peakMB} MB (output ${r.outputMB} MB)${r.threw ? `, ${r.threw}` : ''}`);
+        if (f) fail(`limits ${name}: ${f}`);
+        else ok++;
+      }
+      console.log(`== limits: ${ok}/${names.length} crafted streams (concealment per byte, 120 ms of real concealment per gap, empty packets fill no gap, maxChannels and maxSamples, one copy of a page's audio, decoders made per link) within their bounds of output, peak RSS and time`);
     }
     if (args.includes('--write-fixture')) {
       /** @type {Record<string, string>} */

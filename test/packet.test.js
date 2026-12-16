@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
 // Packet layer (packet.js) tests. The fixture test and the unit tests always
 // run; the libopus comparison needs the reference driver
 // ($OPERARIUS_REF/drivers/pktdrv) and the Stage 0 streams, and skips without them.

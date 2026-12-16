@@ -73,30 +73,47 @@ CELT decoder, and the Stage 1 range coder and packet layer).
   strict `OggOpus.Reader` (which is unchanged):
 
   ```js
-  const live = new OggOpus.LiveReader();
+  const live = new OggOpus.LiveReader();          // { maxChannels: 8 } by default
   for (const ev of live.push(chunk)) {            // any chunk sizes
     if (ev.type === 'link') setup(ev.head.channels, ev.tags); // a new link (tags null if lost)
+    else if (ev.type === 'gap') silence(ev.samples); // a gap beyond the concealment: the caller fills it
     else play(ev.pcm, ev.concealed);              // Float32Array per channel, 48 kHz
   }
   live.end();                                     // never throws; returns []
   live.stats; // bytesSkipped, badPages, pagesLost, pagesDuplicate, pagesIgnored,
-              // packetsLost, samplesConcealed, samplesSkipped
+              // pagesBudgetLimited, packetsLost, samplesConcealed, samplesSkipped,
+              // samplesGap, samplesBudgetLimited
   ```
 
   It never throws on the stream's content: it skips to the next valid page
   after bytes that are not one (bad CRC, garbage); a gap in the page
   sequence numbers, a packet cut by a lost page or a packet that does not
   decode goes to the decoder as lost, and the granule positions give the
-  length to conceal (at most 10 s per gap; if the first audio pages are
-  lost the stream is taken to start at granule position 0); duplicated
-  and out-of-order pages are dropped; each new beginning-of-stream page
-  with an OpusHead starts a new link: the decoder is made again for its
-  layout and a `'link'` event (`link`, `serial`, `head`, `tags`) tells
-  the caller; reading starts at the first OpusHead, so a stream joined
-  after its headers is skipped until the next link; no end-of-stream page
-  is needed. Memory is bounded (two pages of input, one packet of at most
-  61440 bytes per stream) and so is the work per input byte (the resync's
-  CRC checks have a budget per input byte). On clean streams and chains
+  length of the gap (at most 10 s per gap, the rest skipped; if the first
+  audio pages are lost the stream is taken to start at granule position
+  0). The decoder conceals at most 120 ms of a gap; the rest comes as a
+  `'gap'` event (`link`, `samples`) that the reader does not fill.
+  Concealment is paid from a budget earned by the bytes of valid pages
+  (256 channel-samples per byte, at most 480 ms per accepted channel
+  kept): when it is spent, the gap goes to the `'gap'` event and a packet
+  that does not decode is output as silence. Only lost packets are
+  concealed: an empty packet on a page with no page lost does not fill a
+  granule gap. Duplicated and out-of-order pages are dropped; each new
+  beginning-of-stream page with an OpusHead starts a new link (a
+  `'link'` event: `link`, `serial`, `head`, `tags`); its decoder is made
+  at its first audio page and charged to the same budget (4800
+  channel-samples per Opus stream; audio pages are dropped while the
+  budget is short); a link with more channels than `maxChannels` (default
+  8, up to 255 on request) is ignored. Reading starts at the first
+  OpusHead, so a stream joined after its headers is skipped until the next
+  link; no end-of-stream page is needed. Memory is bounded: two pages of
+  input, one packet of at most 61440 bytes per stream, the comment header
+  (16 MiB at most) and the audio of one page, decoded straight into its
+  output block. The work per input byte is bounded by the budgets (the
+  resync's CRC checks, the concealment, the decoders) and by what the
+  packets decode to: Opus allows 120 ms from 2 bytes per stream, so a
+  page of 64 KiB may still hold seconds of audio on `maxChannels`
+  channels. On clean streams and chains
   its output equals opusfile's streaming mode bit for bit; on damaged
   streams it keeps the timeline's length where opusfile reports holes.
 
@@ -129,9 +146,10 @@ code each fail it.
   ```js
   import { OggOpus } from './ogg.js';
   const { channels, sampleRate, tags } = OggOpus.decode(bytes); // Float32Array per channel, 48000, { vendor, comments }
+  OggOpus.decode(bytes, { maxChannels: 8, maxSamples: 28800000 }); // the defaults (10 minutes per channel)
   const file = OggOpus.encode(channels, { bitrate: 128000, tags: { comments: ['TITLE=…'] } });
 
-  const reader = new OggOpus.Reader();
+  const reader = new OggOpus.Reader();                  // { maxChannels: 8 } by default
   for (const block of reader.push(chunk)) play(block); // any chunk sizes; blocks of Float32Array per channel
   reader.end();                                         // throws if the file was cut short
 
@@ -152,7 +170,17 @@ code each fail it.
   (61440 bytes per stream, the RFC 7845 limit), bad or inconsistent
   headers, granule positions going backwards, a packet that does not
   decode or a file without its last page stop it with an `OggOpusError`
-  (opusfile skips damaged pages). At most one page is buffered.
+  (opusfile skips damaged pages). At most one page is buffered, and each
+  packet is decoded straight into the page's output block (one copy of a
+  page's audio). A stream with more channels than `maxChannels` (default
+  8; up to 255 on request) is refused with an `OggOpusError`.
+  `OggOpus.decode()` reads the file twice: first its structure and length
+  without decoding, then it decodes straight into output arrays of that
+  length; a stream longer than `maxSamples` samples per channel (default
+  28 800 000, 10 minutes; `Infinity` for no limit) is refused before any
+  decoding. The comment header's strings (`tags.vendor`,
+  `tags.comments`, up to 16 MiB) are untrusted input: render them as
+  text (never as HTML) and cap what is shown.
   The writer takes 48 kHz float (`sampleRate` 48000; there is no
   resampler), encodes CELT-only with the multistream encoder (family 0
   for 1 or 2 channels and 1 for 3 to 8 by default, or `family: 255`),
@@ -216,7 +244,13 @@ code each fail it.
   SILK switch), decodes in-band FEC (`decodeFec` = 1: the lost frame is
   rebuilt from the next packet's LBRR data), and conceals a lost packet
   (`null`, length 0); `setGain()` (`OPUS_SET_GAIN`), `finalRange`,
-  `lastPacketDuration`, `reset()`. `packet.js` adds `packetHasLbrr()`
+  `lastPacketDuration`, `reset()`. Arguments of the wrong type or size
+  throw `TypeError` or `RangeError` (in `OpusDecoder` and
+  `OpusMultistreamDecoder`): `packet` not a `Uint8Array` or `null`, `len`
+  not an integer or beyond the packet, a fractional `frameSize`, `pcm` not
+  a `Float32Array` of at least `frameSize` × channels samples, `decodeFec`
+  not 0, 1 or a boolean; the values libopus answers with `OPUS_BAD_ARG`
+  still return it. `packet.js` adds `packetHasLbrr()`
   (`opus_packet_has_lbrr`).
 - `silk/`: the SILK decoder ported from libopus 1.6.1 (fixed-point, as in
   every libopus build) — `tables.js` (generated from libopus by
@@ -263,7 +297,12 @@ Hostile files (bit flips, truncation, dropped, repeated and swapped pages,
 splices, broken lacing, absurd header fields, granule positions going
 backwards, huge comment lengths, chained and multiplexed files), fed whole
 and in random chunks, must only raise `OggOpusError`, in bounded time and
-memory. `tools/ogg-mutations.mjs` checks that deliberate breaks in the
+memory. Crafted streams (`tools/ogg-limits.mjs`, also run by
+`test/ogg-limits.test.js`: gaps that ask for seconds of concealment per
+28-byte page, one page of 120 ms packets on many channels, links that
+each make many decoders, a short file that decodes to hours) are read
+each in its own process: output, peak RSS and time must stay within
+bounds set by the input size. `tools/ogg-mutations.mjs` checks that deliberate breaks in the
 reader, the writer and the multistream code each fail it.
 `tools/encoder-reference.mjs` (the Gate 4 harness)
 encodes generated signals and excerpts of freely licensed recordings in every

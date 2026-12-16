@@ -48,7 +48,7 @@
 //   const dec = new OpusMultistreamDecoder({ channels: 6, streams: enc.streams, coupled: enc.coupled, mapping: enc.mapping });
 //   const n = dec.decodeFloat(packet, packet.length, pcm, 5760); // interleaved
 
-import { OpusDecoder } from './decoder.js';
+import { OpusDecoder, checkDecodeArgs } from './decoder.js';
 import { OpusEncoder } from './encoder.js';
 import {
   OPUS_BAD_ARG, OPUS_BANDWIDTH_FULLBAND, OPUS_BANDWIDTH_NARROWBAND, OPUS_BANDWIDTH_SUPERWIDEBAND,
@@ -225,15 +225,18 @@ export class OpusMultistreamDecoder {
    * opus_multistream_decode_float() does. frameSize is the room in pcm, in
    * samples per channel. Returns the samples per channel decoded, or a
    * negative error code (OPUS_BAD_ARG, OPUS_BUFFER_TOO_SMALL,
-   * OPUS_INVALID_PACKET, OPUS_INTERNAL_ERROR).
+   * OPUS_INVALID_PACKET, OPUS_INTERNAL_ERROR). Arguments of the wrong type
+   * or size throw, as for OpusDecoder.decodeFloat (pcm must hold
+   * channels * frameSize samples, frameSize limited to 120 ms).
    * @param {Uint8Array | null} data
    * @param {number} len
    * @param {Float32Array} pcm channels * frameSize samples
    * @param {number} frameSize
-   * @param {number} [decodeFec]
+   * @param {number | boolean} [decodeFec]
    * @returns {number}
    */
   decodeFloat(data, len, pcm, frameSize, decodeFec = 0) {
+    decodeFec = checkDecodeArgs(data, len, pcm, frameSize > 0 ? Math.min(frameSize, this.maxFrame) : frameSize, decodeFec, this.channels);
     if (!(frameSize > 0)) return OPUS_BAD_ARG;
     // Limit frame_size to avoid excessive stack allocations.
     frameSize = Math.min(frameSize, this.maxFrame);

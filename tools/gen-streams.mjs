@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
 // gen-streams.mjs — generate the operarius.js test streams with libopus's
 // opus_demo, store libopus's reference decodes next to them, and write a
 // coverage table derived by parsing every generated packet.

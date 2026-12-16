@@ -480,16 +480,45 @@ export class OpusDecoder {
    * len 0; or recover it from the next packet's in-band FEC: decodeFec 1)
    * into pcm, interleaved. frameSize is the room in pcm, in samples per
    * channel. Returns the samples per channel decoded, or a negative error
-   * code.
+   * code. Arguments of the wrong type or size throw (TypeError,
+   * RangeError): data not a Uint8Array or null, len not an integer or
+   * beyond data, frameSize not an integer, pcm not a Float32Array of at
+   * least frameSize * channels samples, decodeFec not 0, 1 or a boolean.
    * @param {Uint8Array | null} data
    * @param {number} len
    * @param {Float32Array} pcm
    * @param {number} frameSize
-   * @param {number} [decodeFec]
+   * @param {number | boolean} [decodeFec]
    * @returns {number}
    */
   decodeFloat(data, len, pcm, frameSize, decodeFec = 0) {
+    const fec = checkDecodeArgs(data, len, pcm, frameSize, decodeFec, this.channels);
     if (frameSize <= 0) return OPUS_BAD_ARG;
-    return this.decodeNative(data, len, pcm, frameSize, decodeFec);
+    return this.decodeNative(data, len, pcm, frameSize, fec);
   }
+}
+
+/**
+ * The argument checks of decodeFloat (both decoders): wrong types and
+ * sizes throw; values libopus answers with OPUS_BAD_ARG (frameSize <= 0,
+ * len < 0, decodeFec an integer other than 0 or 1) are left to the
+ * decoder. Returns decodeFec as a number.
+ * @param {unknown} data
+ * @param {unknown} len
+ * @param {unknown} pcm
+ * @param {unknown} frameSize
+ * @param {unknown} decodeFec
+ * @param {number} channels
+ * @returns {number}
+ */
+export function checkDecodeArgs(data, len, pcm, frameSize, decodeFec, channels) {
+  if (data !== null && !(data instanceof Uint8Array)) throw new TypeError('data must be a Uint8Array or null');
+  if (typeof len !== 'number' || !Number.isInteger(len)) throw new TypeError('len must be an integer');
+  if (data !== null && len > data.length) throw new RangeError('len is larger than data');
+  if (typeof frameSize !== 'number' || !Number.isInteger(frameSize)) throw new TypeError('frameSize must be an integer');
+  if (!(pcm instanceof Float32Array)) throw new TypeError('pcm must be a Float32Array');
+  if (frameSize > 0 && pcm.length < frameSize * channels) throw new RangeError(`pcm must hold frameSize * channels (${frameSize * channels}) samples`);
+  if (typeof decodeFec === 'boolean') return decodeFec ? 1 : 0;
+  if (typeof decodeFec !== 'number' || !Number.isInteger(decodeFec)) throw new TypeError('decodeFec must be 0, 1 or a boolean');
+  return decodeFec;
 }
